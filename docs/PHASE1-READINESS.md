@@ -65,3 +65,9 @@ Use the M1 8 GB Mac on macOS 26 with Zoom and fictional notes and speech. Record
 - The MVP uses one contract-format file, macOS 26 Japanese assets and personal-use ad-hoc packaging. Actual note-format compatibility, installed CLI/login, permission prompts and asset availability need user-Mac evidence.
 - Phase 2 backlog includes Practice Mode with simulated follow-ups and answer review, expanded settings, and Developer ID signing, notarization and wider distribution if requested. Import-time AI variation and keyword suggestions remain an undecided Phase 1.5 item. [PRD phases](PRD.md#phases)
 - Muse records disposition of P1-08 QA, P1-10 review, each Mac blocker and the final artifact. Route capture/STT issues to P1-04, transport and deadline issues to P1-02/P1-06, import and overlay issues to P1-03/P1-05, and packaging issues to P1-07. Include SHA, platform, fictional case ID, expected/observed behavior and verification needed after the fix.
+
+## Release policy (user-approved 2026-12-30)
+
+- GitHub Releases are tag-triggered (`v*`) from commits contained in `main` only; the workflow verifies ancestry, runs app tests, builds/packages/signs/verifies, and publishes the zip plus SHA-256 checksum as release assets.
+- `v0.x` and hyphenated tags publish as pre-releases. MVP first release: `v0.1.0` pre-release until target-Mac acceptance passes.
+- No manual asset uploads; no personal notes or credentials in release assets.

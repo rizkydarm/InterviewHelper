@@ -13,10 +13,7 @@ on:
           - release
   push:
     branches: [main]
-    paths:
-      - "InterviewHelperApp/**"
-      - "NoteCore/**"
-      - ".github/workflows/macos.yml"
+    tags: ["v*"]
   pull_request:
     paths:
       - "InterviewHelperApp/**"
@@ -69,6 +66,8 @@ jobs:
     name: macos-package
     needs: detect
     if: needs.detect.outputs.app == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +84,14 @@ jobs:
           swift --version
           sw_vers
 
-          if [ "${EVENT_NAME}" = "push" ]; then
+          if [ "${EVENT_NAME}" = "push" ] && [ "${GIT_REF#refs/tags/}" != "${GIT_REF}" ]; then
+            CHANNEL="release"
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::Release tag ${GIT_REF} does not point to a commit on main."
+              exit 1
+            fi
+          elif [ "${EVENT_NAME}" = "push" ]; then
             CHANNEL="main"
             if [ "${GIT_REF}" != "refs/heads/main" ]; then
               echo "::error::Release push packaging is only permitted from refs/heads/main (got ${GIT_REF})."
@@ -193,9 +199,11 @@ jobs:
           ditto -x -k "${ZIP_PATH}" "${VERIFY_DIR}"
           codesign --verify --strict --verbose=2 "${VERIFY_DIR}/InterviewNoteHelper.app"
 
-          shasum -a 256 "${ZIP_PATH}"
+          (cd "${RUNNER_TEMP}" && shasum -a 256 "${ARTIFACT_NAME}.zip" > "${ARTIFACT_NAME}.zip.sha256")
+          cat "${RUNNER_TEMP}/${ARTIFACT_NAME}.zip.sha256"
           echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
           echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${RUNNER_TEMP}/${ARTIFACT_NAME}.zip.sha256" >> "$GITHUB_OUTPUT"
 
       - name: Upload app artifact
         uses: actions/upload-artifact@v4
@@ -204,3 +212,28 @@ jobs:
           path: ${{ steps.archive.outputs.zip_path }}
           retention-days: 30
           if-no-files-found: error
+
+      - name: Publish GitHub Release (tag only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_PATH: ${{ steps.archive.outputs.zip_path }}
+          SHA_PATH: ${{ steps.archive.outputs.sha_path }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "InterviewNoteHelper ${TAG} (macOS 26, arm64, ad-hoc signed)."
+            echo
+            echo "Install: unzip, move InterviewNoteHelper.app to Applications, right-click > Open (first launch only)."
+            echo "Requires: macOS 26 on Apple Silicon; agy CLI installed and logged in for AI matching (local fallback and manual search work without it)."
+            echo "Commit: ${GITHUB_SHA}"
+          } > "${NOTES}"
+          PRERELEASE=""
+          case "${TAG}" in v0.*|*-*) PRERELEASE="--prerelease" ;; esac
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" --clobber
+          else
+            gh release create "${TAG}" "${ZIP_PATH}" "${SHA_PATH}" --title "InterviewNoteHelper ${TAG}" --notes-file "${NOTES}" ${PRERELEASE}
+          fi
