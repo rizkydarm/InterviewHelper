@@ -15,6 +15,15 @@ external director. Repo: github.com/rizkydarm/InterviewHelper
 | Worker / Programmer | Helium | agy gemini-helium-medium | UI, boilerplate, docs, bulk tasks |
 | Tester / QA | DeepSeek | OpenCode deepseek-v4.1-flash-free | Tests, edge cases, independent review |
 
+Skills: besides the global UI/UX set, eight Swift/macOS skills copied
+2026-12-30 from the user's Iris project (macos, swiftui-expert,
+swift-architecture, swift-concurrency, swift-testing-expert,
+apple-ui-design, swiftdata-pro, xcodebuildmcp-cli) are installed
+globally on muse-vps (~/.agents/skills, symlinked into Codex/agy/
+OpenCode; macos skill adapted to this office). They are deliberately
+not committed to this public repo: only two declare a license (MIT).
+Dispatch prompts name the exact skills each task should load.
+
 Quota/RAM rules: Astra+Sol share the Codex Plus quota; Neon+Helium
 share the agy quota; DeepSeek free tier may be exhausted on the
 shared egress IP (fallback order: free → KiosAPI → Ariaseta →

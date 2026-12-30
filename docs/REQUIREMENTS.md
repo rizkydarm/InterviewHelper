@@ -84,7 +84,8 @@ interview: overlay yang akurat tapi menyita perhatian tetap merugikan.
 
 ## Belum diputuskan / belum diketahui
 
-- Versi macOS di M1 user; apakah agy CLI terpasang + login di Mac itu
+- Mac user: M1, RAM 8 GB, macOS 26 (dikonfirmasi 2026-12-30).
+  Apakah agy CLI terpasang + login di Mac itu
   (app memanggil agy di Mac, bukan di VPS).
 - Format/template persis file .md catatan (menunggu contoh dari user;
   parser dirancang toleran, template sederhana diusulkan di PRD).
