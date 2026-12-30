@@ -2,11 +2,51 @@ import AppKit
 import SwiftUI
 
 struct OverlayMenuContent: View {
-    @Bindable var coordinator: OverlayCoordinator
+    let coordinator: OverlayCoordinator
+
+    private var textSizeBinding: Binding<OverlayTextSize> {
+        Binding(
+            get: { coordinator.textSize },
+            set: { newValue in
+                coordinator.setTextSize(newValue)
+            }
+        )
+    }
 
     var body: some View {
-        Button(coordinator.isPanelVisible ? "Hide Overlay" : "Show Overlay") {
-            coordinator.toggleOverlay()
+        Button(coordinator.isPanelVisible ? "Hide Overlay  ⌃⌥⌘O" : "Show Overlay  ⌃⌥⌘O") {
+            coordinator.send(.shortcut(.toggleOverlay))
+        }
+
+        Button(
+            coordinator.canToggleAnswer
+                ? (coordinator.isAnswerExpanded ? "Short Notes  ⌃⌥⌘A" : "Full Answer  ⌃⌥⌘A")
+                : "No Full Answer"
+        ) {
+            coordinator.send(.shortcut(.toggleAnswer))
+        }
+        .disabled(!coordinator.canToggleAnswer)
+
+        Button("Search Notes…  ⌃⌥⌘F") {
+            coordinator.send(.shortcut(.openSearch))
+        }
+
+        if !coordinator.visibleCandidates.isEmpty {
+            Menu("Candidates") {
+                ForEach(Array(coordinator.visibleCandidates.enumerated()), id: \.element.id) { index, candidate in
+                    let slot = index + 1
+                    let isSelected = candidate.id == coordinator.activeCandidateID
+                    Button {
+                        coordinator.send(.shortcut(.selectCandidate(slot)))
+                    } label: {
+                        if isSelected {
+                            Label("\(slot). \(candidate.title)  ⌃⌥⌘\(slot)", systemImage: "checkmark")
+                        } else {
+                            Text("\(slot). \(candidate.title)  ⌃⌥⌘\(slot)")
+                        }
+                    }
+                }
+            }
         }
 
         Divider()
@@ -33,12 +73,22 @@ struct OverlayMenuContent: View {
 
             Divider()
 
-            Picker("Text Size", selection: $coordinator.textSize) {
+            Picker("Text Size", selection: textSizeBinding) {
                 ForEach(OverlayTextSize.allCases) { size in
                     Text(size.menuTitle).tag(size)
                 }
             }
             .pickerStyle(.inline)
+        }
+
+        if !coordinator.hotkeyErrors.isEmpty {
+            Divider()
+
+            Menu("Shortcut Status") {
+                ForEach(Array(coordinator.hotkeyErrors.enumerated()), id: \.offset) { _, error in
+                    Text(error.quietMessage)
+                }
+            }
         }
 
         Divider()

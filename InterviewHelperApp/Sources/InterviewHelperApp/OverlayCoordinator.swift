@@ -1,43 +1,160 @@
 import Foundation
+import NoteCore
 import Observation
 
 @Observable
 @MainActor
-final class OverlayCoordinator {
+final class OverlayCoordinator: OverlaySurface {
     private(set) var isPanelVisible: Bool = false
-
-    var isTranscriptVisible: Bool = true {
-        didSet {
-            refreshPanel()
-        }
-    }
-
-    var textSize: OverlayTextSize = .small {
-        didSet {
-            refreshPanel()
-        }
-    }
+    private(set) var state: OverlayState
+    private(set) var hotkeyErrors: [HotkeyError] = []
+    private(set) var isBound: Bool = false
 
     @ObservationIgnored
     private let panelController: OverlayPanelController
 
+    @ObservationIgnored
+    private let hotkeys: any HotkeyService
+
+    @ObservationIgnored
+    private let searchController: ManualSearchController
+
+    @ObservationIgnored
+    private let fixtureNotes: [Note]
+
+    @ObservationIgnored
+    private var actionSink: (@MainActor (OverlayAction) -> Void)?
+
+    @ObservationIgnored
+    private var searchVersion: UInt64 = 0
+
     convenience init() {
-        self.init(panelController: OverlayPanelController())
+        self.init(
+            panelController: OverlayPanelController(),
+            hotkeys: GlobalHotkeys(),
+            searchController: ManualSearchController()
+        )
     }
 
-    init(panelController: OverlayPanelController) {
+    convenience init(hotkeys: any HotkeyService) {
+        self.init(
+            panelController: OverlayPanelController(),
+            hotkeys: hotkeys,
+            searchController: ManualSearchController()
+        )
+    }
+
+    convenience init(panelController: OverlayPanelController) {
+        self.init(
+            panelController: panelController,
+            hotkeys: GlobalHotkeys(),
+            searchController: ManualSearchController()
+        )
+    }
+
+    init(
+        panelController: OverlayPanelController,
+        hotkeys: any HotkeyService,
+        searchController: ManualSearchController = ManualSearchController(),
+        initialState: OverlayState = OverlayFixture.initialState(),
+        fixtureNotes: [Note] = OverlayFixture.sampleNotes
+    ) {
         self.panelController = panelController
+        self.hotkeys = hotkeys
+        self.searchController = searchController
+        self.state = initialState
+        self.fixtureNotes = fixtureNotes
+
         self.panelController.onVisibilityChange = { [weak self] isVisible in
             guard let self, self.isPanelVisible != isVisible else {
                 return
             }
             self.isPanelVisible = isVisible
         }
+        self.panelController.onAction = { [weak self] action in
+            self?.send(action)
+        }
+        self.searchController.onAction = { [weak self] action in
+            self?.send(action)
+        }
         self.isPanelVisible = self.panelController.syncVisibility()
     }
 
+    var isTranscriptVisible: Bool {
+        state.isTranscriptVisible
+    }
+
+    var textSize: OverlayTextSize {
+        state.textSize
+    }
+
+    var canToggleAnswer: Bool {
+        state.content.hasFullAnswer
+    }
+
+    var isAnswerExpanded: Bool {
+        state.content.isAnswerExpanded
+    }
+
+    var isSearchOpen: Bool {
+        state.search != nil
+    }
+
+    var visibleCandidates: [Candidate] {
+        state.content.visibleCandidates
+    }
+
+    var activeCandidateID: NoteID? {
+        state.content.display?.id
+    }
+
     var display: DisplayB {
-        OverlayFixture.sample(includeTranscript: isTranscriptVisible)
+        if let current = state.content.display {
+            return current
+        }
+        return OverlayFixture.sample(includeTranscript: state.isTranscriptVisible)
+    }
+
+    // MARK: - OverlaySurface
+
+    func bind(_ send: @escaping @MainActor (OverlayAction) -> Void) {
+        hotkeys.unregister()
+        actionSink = send
+        isBound = true
+
+        panelController.onAction = { [weak self] action in
+            self?.send(action)
+        }
+        searchController.onAction = { [weak self] action in
+            self?.send(action)
+        }
+
+        hotkeyErrors = hotkeys.register { [weak self] hotkeyAction in
+            guard let self else {
+                return
+            }
+            self.send(.shortcut(hotkeyAction))
+        }
+    }
+
+    func render(_ state: OverlayState) {
+        self.state = state
+        panelController.update(content: state.content, textSize: state.textSize)
+        searchController.update(
+            search: state.search,
+            textSize: state.textSize,
+            relativeTo: panelController.panelFrame
+        )
+    }
+
+    func showOverlay() {
+        panelController.show(content: state.content, textSize: state.textSize)
+        syncPanelVisibility()
+    }
+
+    func hideOverlay() {
+        panelController.hide()
+        syncPanelVisibility()
     }
 
     func toggleOverlay() {
@@ -49,40 +166,173 @@ final class OverlayCoordinator {
         }
     }
 
-    func showOverlay() {
-        panelController.show(display: display, textSize: textSize)
-        syncPanelVisibility()
+    func unbind() {
+        hotkeys.unregister()
+        hotkeyErrors = []
+        searchController.close(restoreFocus: true)
+        searchController.onAction = nil
+        panelController.onAction = nil
+        actionSink = nil
+        isBound = false
     }
 
-    func hideOverlay() {
-        panelController.hide()
-        syncPanelVisibility()
+    // MARK: - Action Dispatch
+
+    func send(_ action: OverlayAction) {
+        if let actionSink {
+            actionSink(action)
+            return
+        }
+        applyFixtureAction(action)
     }
 
     func toggleTranscriptVisibility() {
-        isTranscriptVisible.toggle()
+        send(.setTranscriptVisible(!state.isTranscriptVisible))
+    }
+
+    func setTextSize(_ size: OverlayTextSize) {
+        guard size != state.textSize else {
+            return
+        }
+        send(.setTextSize(size))
     }
 
     func increaseTextSize() {
-        guard let nextSize = textSize.larger else {
+        guard let nextSize = state.textSize.larger else {
             return
         }
-        textSize = nextSize
+        send(.setTextSize(nextSize))
     }
 
     func decreaseTextSize() {
-        guard let previousSize = textSize.smaller else {
+        guard let previousSize = state.textSize.smaller else {
             return
         }
-        textSize = previousSize
+        send(.setTextSize(previousSize))
     }
 
     func resetTextSize() {
-        textSize = .small
+        send(.setTextSize(.small))
     }
 
-    private func refreshPanel() {
-        panelController.update(display: display, textSize: textSize)
+    // MARK: - Standalone Fictional Fixture Reducer (pre-P1-06)
+
+    private func applyFixtureAction(_ action: OverlayAction) {
+        switch action {
+        case .shortcut(let shortcut):
+            applyShortcut(shortcut)
+        case .setTranscriptVisible(let visible):
+            let updatedContent = applyingTranscriptVisibility(visible, to: state.content)
+            render(copyState(content: updatedContent, isTranscriptVisible: visible))
+        case .setTextSize(let size):
+            render(copyState(textSize: size))
+        case .queryChanged(let query):
+            searchVersion &+= 1
+            let results = OverlayState.rankCandidates(query: query, in: fixtureNotes, limit: 10)
+            let search = SearchState(version: searchVersion, query: query, results: results)
+            render(copyState(search: .some(search)))
+        case .chooseResult(_, let id):
+            if let nextContent = contentSelecting(
+                id: id,
+                source: .manual,
+                preservingCandidates: state.content.visibleCandidates
+            ) {
+                render(copyState(content: nextContent, search: .some(nil)))
+            } else {
+                render(copyState(search: .some(nil)))
+            }
+        case .start, .stop, .importNotes, .chooseCLI, .resetCLI:
+            break
+        }
+    }
+
+    private func applyShortcut(_ shortcut: HotkeyAction) {
+        switch shortcut {
+        case .toggleOverlay:
+            toggleOverlay()
+        case .toggleAnswer:
+            render(copyState(content: state.content.togglingAnswer()))
+        case .openSearch:
+            searchVersion &+= 1
+            let initialResults = fixtureNotes.prefix(10).map { Candidate(id: $0.id, title: $0.title) }
+            let search = SearchState(version: searchVersion, query: "", results: Array(initialResults))
+            render(copyState(search: .some(search)))
+        case .dismissSearch:
+            render(copyState(search: .some(nil)))
+        case .selectCandidate(let slot):
+            guard let id = state.content.candidateID(at: slot) else {
+                return
+            }
+            if let nextContent = contentSelecting(
+                id: id,
+                source: state.content.display?.source ?? .fixture,
+                preservingCandidates: state.content.visibleCandidates
+            ) {
+                render(copyState(content: nextContent))
+            }
+        }
+    }
+
+    private func contentSelecting(
+        id: NoteID,
+        source: DisplaySource,
+        preservingCandidates candidates: [Candidate]
+    ) -> OverlayContent? {
+        guard let note = fixtureNotes.first(where: { $0.id == id }) else {
+            return nil
+        }
+
+        let transcript = state.isTranscriptVisible ? state.content.transcript ?? OverlayFixture.defaultTranscript : nil
+        var nextCandidates = Array(candidates.prefix(3))
+        if !nextCandidates.contains(where: { $0.id == id }) {
+            nextCandidates.insert(Candidate(id: note.id, title: note.title), at: 0)
+            nextCandidates = Array(nextCandidates.prefix(3))
+        }
+
+        let display = OverlayFixture.sampleDisplay(
+            for: note,
+            transcript: transcript,
+            source: source,
+            candidates: nextCandidates
+        )
+        // Always reset Display C to Display B on selection change.
+        return .selected(display, fullAnswer: note.fullAnswer, expanded: false)
+    }
+
+    private func applyingTranscriptVisibility(_ visible: Bool, to content: OverlayContent) -> OverlayContent {
+        let fallbackTranscript = visible ? OverlayFixture.defaultTranscript : nil
+        switch content {
+        case .empty(let existing, let noHit):
+            return .empty(transcript: visible ? (existing ?? fallbackTranscript) : nil, noHit: noHit)
+        case .selected(let display, let fullAnswer, let expanded):
+            let updatedDisplay = DisplayB(
+                id: display.id,
+                title: display.title,
+                transcript: visible ? (display.transcript ?? fallbackTranscript) : nil,
+                rows: display.rows,
+                source: display.source,
+                candidates: display.candidates
+            )
+            return .selected(updatedDisplay, fullAnswer: fullAnswer, expanded: expanded)
+        }
+    }
+
+    private func copyState(
+        content: OverlayContent? = nil,
+        search: SearchState?? = nil,
+        isTranscriptVisible: Bool? = nil,
+        textSize: OverlayTextSize? = nil
+    ) -> OverlayState {
+        OverlayState(
+            content: content ?? state.content,
+            search: search ?? state.search,
+            isRunning: state.isRunning,
+            isTranscriptVisible: isTranscriptVisible ?? state.isTranscriptVisible,
+            textSize: textSize ?? state.textSize,
+            audioStatus: state.audioStatus,
+            acpStatus: state.acpStatus,
+            importMessages: state.importMessages
+        )
     }
 
     private func syncPanelVisibility() {
