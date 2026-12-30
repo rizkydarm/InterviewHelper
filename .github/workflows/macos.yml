@@ -1,0 +1,55 @@
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "InterviewHelperApp/**"
+      - "NoteCore/**"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "InterviewHelperApp/**"
+      - "NoteCore/**"
+      - ".github/workflows/macos.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: detect
+    runs-on: ubuntu-latest
+    outputs:
+      app: ${{ steps.check.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          if ls InterviewHelperApp/*.xcodeproj >/dev/null 2>&1 || [ -f InterviewHelperApp/Package.swift ]; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app=false" >> "$GITHUB_OUTPUT"
+            echo "app target does not exist yet; macOS build skipped"
+          fi
+
+  build:
+    name: macos-build
+    needs: detect
+    if: needs.detect.outputs.app == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode version
+        run: xcodebuild -version
+      - name: Build app (unsigned)
+        run: |
+          set -e
+          if ls InterviewHelperApp/*.xcodeproj >/dev/null 2>&1; then
+            xcodebuild -project InterviewHelperApp/*.xcodeproj \
+              -scheme InterviewHelperApp -configuration Debug \
+              CODE_SIGNING_ALLOWED=NO build
+          else
+            swift build --package-path InterviewHelperApp
+          fi

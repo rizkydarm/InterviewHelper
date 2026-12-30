@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Required project documents exist
+        run: |
+          set -e
+          for f in README.md AGENTS.md CONTRIBUTING.md \
+                   docs/REQUIREMENTS.md docs/PRD.md \
+                   docs/ORCHESTRATION.md docs/PHASE0-PLAN.md; do
+            test -s "$f" || { echo "missing or empty: $f"; exit 1; }
+          done
+          echo "all required documents present"
+      - name: No personal-data markers in tracked files
+        run: |
+          if git grep -nIE 'BEGIN (RSA|OPENSSH|EC) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}' -- . ':!.github/workflows/ci.yml'; then
+            echo "possible secret material found"; exit 1
+          fi
+          echo "no secret markers found"
+
+  detect:
+    name: detect
+    runs-on: ubuntu-latest
+    outputs:
+      notecore: ${{ steps.check.outputs.notecore }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          if [ -f NoteCore/Package.swift ]; then
+            echo "notecore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "notecore=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  swift-linux:
+    name: swift-linux
+    needs: detect
+    if: needs.detect.outputs.notecore == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Build and test NoteCore
+        run: swift test --package-path NoteCore
