@@ -289,12 +289,13 @@ final class ACPClientTests: XCTestCase {
         pollIntervalNanoseconds: UInt64 = 2_000_000,
         condition: @Sendable () -> Bool
     ) async -> Bool {
-        let deadline = ContinuousClock().now.advanced(by: timeout)
+        let clock = ContinuousClock()
+        let deadline: ContinuousClock.Instant = clock.now.advanced(by: timeout)
         while !condition() {
-            if Task.isCancelled || ContinuousClock().now >= deadline {
+            if Task<Never, Never>.isCancelled || clock.now >= deadline {
                 return false
             }
-            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+            try? await Task<Never, Never>.sleep(nanoseconds: pollIntervalNanoseconds)
         }
         return true
     }
@@ -815,18 +816,19 @@ final class ACPClientTests: XCTestCase {
         )
         let permissionEmitted = LockedBox(false)
 
-        let factory = FakeACPChildFactory { spawnIndex in
+        let waitForDenial: @Sendable (FakeACPChild) async -> Void = { child in
+            guard permissionEmitted.withLock({ $0 }) else {
+                return
+            }
+            // Wait for the concurrent reply before fake child termination rejects writes.
+            _ = await Self.waitUntilCondition(timeout: .seconds(2)) {
+                child.sentFrames.contains(expectedDenial)
+            }
+        }
+
+        let factory = FakeACPChildFactory { (spawnIndex: Int) -> FakeACPChild in
             FakeACPChild(
-                beforeTerminate: spawnIndex == 0 ? { child in
-                    guard permissionEmitted.withLock({ $0 }) else {
-                        return
-                    }
-                    // Wait for ACPClient's concurrent sendWireReply Task to deliver the denial
-                    // before fake child termination rejects writes (eliminates Task-scheduling race).
-                    _ = await Self.waitUntilCondition(timeout: .seconds(2)) {
-                        child.sentFrames.contains(expectedDenial)
-                    }
-                } : nil,
+                beforeTerminate: spawnIndex == 0 ? waitForDenial : nil,
                 onWrite: { frame, child in
                     if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-\(spawnIndex)") {
                         return
@@ -845,7 +847,7 @@ final class ACPClientTests: XCTestCase {
         }
 
         let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
-        let stream = await client.start(generation: 1, cliPath: nil)
+        let stream: AsyncStream<ACPStatus> = await client.start(generation: 1, cliPath: nil)
         _ = await waitForStatus(.ready, in: stream)
 
         let (_, request) = sampleNotesAndRequest()
@@ -856,7 +858,7 @@ final class ACPClientTests: XCTestCase {
             XCTAssertEqual(error, .protocolFailure)
         }
 
-        let firstChild = try XCTUnwrap(factory.children.first)
+        let firstChild: FakeACPChild = try XCTUnwrap(factory.children.first)
         let sentDenial = await Self.waitUntilCondition(timeout: .seconds(2)) {
             firstChild.sentFrames.contains(expectedDenial)
         }
