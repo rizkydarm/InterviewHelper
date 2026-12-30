@@ -17,5 +17,12 @@ let package = Package(
                 .product(name: "NoteCore", package: "NoteCore"),
             ]
         ),
+        .testTarget(
+            name: "InterviewHelperAppTests",
+            dependencies: [
+                "InterviewHelperApp",
+                .product(name: "NoteCore", package: "NoteCore"),
+            ]
+        ),
     ]
 )

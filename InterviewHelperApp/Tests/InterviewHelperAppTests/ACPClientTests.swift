@@ -1,0 +1,870 @@
+import Foundation
+import XCTest
+import NoteCore
+@testable import InterviewHelperApp
+
+final class ACPClientTests: XCTestCase {
+    // MARK: - Test doubles
+
+    private final class LockedBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ initialValue: Value) {
+            self.value = initialValue
+        }
+
+        func withLock<R>(_ body: (inout Value) -> R) -> R {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&value)
+        }
+    }
+
+    private final class FakeACPChild: ACPChildProcess, @unchecked Sendable {
+        let events: AsyncStream<ACPChildEvent>
+        private let continuation: AsyncStream<ACPChildEvent>.Continuation
+        private let lock = NSLock()
+
+        private var writtenChunks: [Data] = []
+        private var writeDecoder = ACPFrameDecoder()
+        private var decodedWrites: [ACPFrame] = []
+        private var terminated = false
+        private var onWriteHandler: (@Sendable (ACPFrame, FakeACPChild) -> Void)?
+        private var writeError: Error?
+
+        init(onWrite: (@Sendable (ACPFrame, FakeACPChild) -> Void)? = nil) {
+            let (stream, continuation) = AsyncStream<ACPChildEvent>.makeStream()
+            self.events = stream
+            self.continuation = continuation
+            self.onWriteHandler = onWrite
+        }
+
+        func setOnWrite(_ handler: (@Sendable (ACPFrame, FakeACPChild) -> Void)?) {
+            withLock {
+                onWriteHandler = handler
+            }
+        }
+
+        func setWriteError(_ error: Error?) {
+            withLock {
+                writeError = error
+            }
+        }
+
+        var isTerminated: Bool {
+            withLock { terminated }
+        }
+
+        var sentFrames: [ACPFrame] {
+            withLock { decodedWrites }
+        }
+
+        var rawWrittenData: Data {
+            withLock {
+                writtenChunks.reduce(into: Data()) { $0.append($1) }
+            }
+        }
+
+        func write(_ data: Data) async throws {
+            let (errorToThrow, frames, handler) = withLock { () -> (Error?, [ACPFrame], (@Sendable (ACPFrame, FakeACPChild) -> Void)?) in
+                if let writeError {
+                    return (writeError, [], nil)
+                }
+                if terminated {
+                    return (MatchTransportError.processFailed, [], nil)
+                }
+                writtenChunks.append(data)
+                let newlyDecoded = (try? writeDecoder.append(data)) ?? []
+                decodedWrites.append(contentsOf: newlyDecoded)
+                return (nil, newlyDecoded, onWriteHandler)
+            }
+
+            if let errorToThrow {
+                throw errorToThrow
+            }
+            if let handler {
+                for frame in frames {
+                    handler(frame, self)
+                }
+            }
+        }
+
+        func emitStdout(_ string: String) {
+            emitStdout(Data(string.utf8))
+        }
+
+        func emitStdout(_ data: Data) {
+            continuation.yield(.stdout(data))
+        }
+
+        func emitSplitStdout(_ string: String, chunkSize: Int) {
+            let bytes = Array(string.utf8)
+            var offset = 0
+            while offset < bytes.count {
+                let end = min(offset + max(1, chunkSize), bytes.count)
+                continuation.yield(.stdout(Data(bytes[offset..<end])))
+                offset = end
+            }
+        }
+
+        func emitExit(_ code: Int32) {
+            continuation.yield(.exited(code))
+            continuation.finish()
+        }
+
+        func terminate() async {
+            withLock {
+                terminated = true
+            }
+            continuation.finish()
+        }
+
+        private func withLock<T>(_ body: () -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+    }
+
+    private final class FakeACPChildFactory: ACPChildFactory, @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolvedPath: String?
+        private var childBuilder: @Sendable (Int) -> FakeACPChild
+        private var spawnedChildren: [FakeACPChild] = []
+        private var spawnedPaths: [String] = []
+
+        init(
+            resolvedPath: String? = "/opt/homebrew/bin/agy",
+            childBuilder: @escaping @Sendable (Int) -> FakeACPChild
+        ) {
+            self.resolvedPath = resolvedPath
+            self.childBuilder = childBuilder
+        }
+
+        var children: [FakeACPChild] {
+            withLock { spawnedChildren }
+        }
+
+        var spawnCount: Int {
+            withLock { spawnedChildren.count }
+        }
+
+        func resolveExecutable(preferredPath: String?) -> String? {
+            withLock {
+                resolvedPath
+            }
+        }
+
+        func spawn(executablePath: String) throws -> ACPChildSpawnResult {
+            let (child, index) = withLock { () -> (FakeACPChild, Int) in
+                let idx = spawnedChildren.count
+                let child = childBuilder(idx)
+                spawnedChildren.append(child)
+                spawnedPaths.append(executablePath)
+                return (child, idx)
+            }
+            return ACPChildSpawnResult(child: child, workingDirectoryPath: "/tmp/fake-empty-acp-\(index)")
+        }
+
+        private func withLock<T>(_ body: () -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func rpcIDJSON(_ id: ACPRPCID) -> String {
+        switch id {
+        case .int(let value):
+            return "\(value)"
+        case .string(let value):
+            return "\"\(value)\""
+        }
+    }
+
+    private static func handleStandardHandshake(
+        _ frame: ACPFrame,
+        on child: FakeACPChild,
+        sessionID: String = "sess-1",
+        modelID: String = "gemini-helium-medium",
+        splitChunkSize: Int? = nil
+    ) -> Bool {
+        guard case .request(let id, let method, _) = frame else {
+            return false
+        }
+        let idStr = rpcIDJSON(id)
+        let response: String
+        switch method {
+        case "initialize":
+            response = "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"protocolVersion\":1}}\n"
+        case "session/new":
+            response = "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"sessionId\":\"\(sessionID)\"}}\n"
+        case "session/set_model":
+            response = "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"modelId\":\"\(modelID)\"}}\n"
+        default:
+            return false
+        }
+        if let splitChunkSize {
+            child.emitSplitStdout(response, chunkSize: splitChunkSize)
+        } else {
+            child.emitStdout(response)
+        }
+        return true
+    }
+
+    private func sampleNotesAndRequest() -> (notes: [Note], request: MatchRequest) {
+        let md = """
+        ## LOCAL_TITLE_SENTINEL_A
+        Q: 月面図書館ではどんな工夫をしましたか？
+        Keywords: LOCAL_KEYWORD_SENTINEL_A
+        - LOCAL_STARTER_SENTINEL_A
+        ---
+        LOCAL_ANSWER_SENTINEL_A
+
+        ## LOCAL_MISSING_Q_SENTINEL
+        Keywords: LOCAL_NO_Q_KW
+        - LOCAL_NO_Q_STARTER
+        ---
+        LOCAL_NO_Q_ANSWER
+
+        ## LOCAL_TITLE_SENTINEL_B
+        Q: 困難な障害をどう切り抜けましたか？
+        Keywords: LOCAL_KEYWORD_SENTINEL_B
+        - LOCAL_STARTER_SENTINEL_B
+        ---
+        LOCAL_ANSWER_SENTINEL_B
+        """
+        let notes = MarkdownNoteParser.parse(md).notes
+        let entries = notes.compactMap(\.questionEntry)
+        let request = MatchRequest(
+            transcript: "月面図書館での工夫について教えてください",
+            questions: entries
+        )
+        return (notes, request)
+    }
+
+    private func waitForStatus(
+        _ expected: ACPStatus,
+        in stream: AsyncStream<ACPStatus>
+    ) async -> [ACPStatus] {
+        var seen: [ACPStatus] = []
+        for await status in stream {
+            seen.append(status)
+            if status == expected {
+                return seen
+            }
+        }
+        return seen
+    }
+
+    private func fastTestConfig(
+        cancelDrainNS: UInt64 = 50_000_000,
+        handshakeNS: UInt64 = 500_000_000,
+        backoffNS: [UInt64] = [10_000_000, 20_000_000],
+        maxFailures: Int = 3
+    ) -> ACPClientConfiguration {
+        ACPClientConfiguration(
+            maxFrameBytes: ACPProtocolConstants.defaultMaxFrameBytes,
+            maxResponseBytes: ACPProtocolConstants.defaultMaxResponseBytes,
+            cancelDrainTimeoutNanoseconds: cancelDrainNS,
+            handshakeTimeoutNanoseconds: handshakeNS,
+            backoffNanoseconds: backoffNS,
+            maxConsecutiveRecoveryFailures: maxFailures
+        )
+    }
+
+    // MARK: - Tests
+
+    func testExecutableDiscoveryOrderAndExecutabilityChecks() {
+        let executableSet: Set<String> = [
+            "/custom/bin/agy",
+            "/env/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+
+        let discovery = ACPExecutableDiscovery(
+            environment: ["PATH": "/nonexistent:/env/bin"],
+            knownPaths: ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+            isExecutableFile: { executableSet.contains($0) }
+        )
+
+        XCTAssertEqual(discovery.resolve(preferredPath: "/custom/bin/agy"), "/custom/bin/agy")
+        XCTAssertEqual(discovery.resolve(preferredPath: "relative/agy"), "/env/bin/agy")
+        XCTAssertEqual(discovery.resolve(preferredPath: nil), "/env/bin/agy")
+
+        let knownOnly = ACPExecutableDiscovery(
+            environment: ["PATH": "/missing"],
+            knownPaths: ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+            isExecutableFile: { $0 == "/usr/local/bin/agy" }
+        )
+        XCTAssertEqual(knownOnly.resolve(preferredPath: nil), "/usr/local/bin/agy")
+
+        let none = ACPExecutableDiscovery(
+            environment: ["PATH": "/missing"],
+            knownPaths: ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+            isExecutableFile: { _ in false }
+        )
+        XCTAssertNil(none.resolve(preferredPath: "/not/found"))
+    }
+
+    func testMissingCLISurfacesStatusAndMatchReturnsUnavailable() async {
+        let factory = FakeACPChildFactory(resolvedPath: nil) { _ in FakeACPChild() }
+        let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
+
+        let stream = await client.start(generation: 1, cliPath: nil)
+        let seen = await waitForStatus(.missingCLI, in: stream)
+        XCTAssertEqual(seen.last, .missingCLI)
+        XCTAssertEqual(factory.spawnCount, 0)
+
+        let (_, request) = sampleNotesAndRequest()
+        do {
+            _ = try await client.match(request)
+            XCTFail("Expected unavailable error")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .unavailable)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        await client.stop(generation: 2)
+    }
+
+    func testSplitFramesUnrelatedNotificationsOrderedChunksAndPrivacyBoundary() async throws {
+        let factory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-live", splitChunkSize: 7) {
+                    return
+                }
+                guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                let idStr = Self.rpcIDJSON(id)
+                let wire =
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"value\":1}}\n" +
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-live\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"internal thought\"}}}}\n" +
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-other\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"WRONG_SESSION\"}}}}\n" +
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-live\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\"}}}}\n" +
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-live\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\\"alternatives\\\":[\\\"n003\\\"],\\\"confidence\\\":0.87}\"}}}}\n" +
+                    "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                child.emitSplitStdout(wire, chunkSize: 5)
+            }
+        }
+
+        let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
+        let stream = await client.start(generation: 1, cliPath: nil)
+        let seen = await waitForStatus(.ready, in: stream)
+        XCTAssertEqual(seen.last, .ready)
+
+        let (_, request) = sampleNotesAndRequest()
+        let selection1 = try await client.match(request)
+        XCTAssertEqual(selection1.matchedID.rawValue, "n001")
+        XCTAssertEqual(selection1.alternatives.map(\.rawValue), ["n003"])
+        XCTAssertEqual(selection1.confidence, 0.87, accuracy: 1e-12)
+
+        // Second match reuses the same healthy child process and session.
+        let selection2 = try await client.match(request)
+        XCTAssertEqual(selection2.matchedID.rawValue, "n001")
+        XCTAssertEqual(factory.spawnCount, 1)
+
+        // Inspect all outbound bytes written to stdin for privacy and handshake contract.
+        let child = try XCTUnwrap(factory.children.first)
+        let sentMethods = child.sentFrames.compactMap { frame -> String? in
+            if case .request(_, let method, _) = frame { return method }
+            return nil
+        }
+        XCTAssertEqual(
+            sentMethods,
+            ["initialize", "session/new", "session/set_model", "session/prompt", "session/prompt"]
+        )
+
+        let outboundText = try XCTUnwrap(String(data: child.rawWrittenData, encoding: .utf8))
+        let forbiddenSentinels = [
+            "LOCAL_TITLE_SENTINEL_A",
+            "LOCAL_KEYWORD_SENTINEL_A",
+            "LOCAL_STARTER_SENTINEL_A",
+            "LOCAL_ANSWER_SENTINEL_A",
+            "LOCAL_MISSING_Q_SENTINEL",
+            "LOCAL_NO_Q_KW",
+            "LOCAL_NO_Q_STARTER",
+            "LOCAL_NO_Q_ANSWER",
+            "LOCAL_TITLE_SENTINEL_B",
+            "LOCAL_KEYWORD_SENTINEL_B",
+            "LOCAL_STARTER_SENTINEL_B",
+            "LOCAL_ANSWER_SENTINEL_B",
+        ]
+        for sentinel in forbiddenSentinels {
+            XCTAssertFalse(outboundText.contains(sentinel), "Sentinel leaked over ACP wire: \(sentinel)")
+        }
+
+        await client.stop(generation: 2)
+        XCTAssertTrue(child.isTerminated)
+    }
+
+    func testInvalidModelOutputPropagatesMatchResponseErrorAndKeepsSessionReady() async throws {
+        let promptCounter = LockedBox(0)
+
+        let factory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child) {
+                    return
+                }
+                guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                let current = promptCounter.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+
+                let idStr = Self.rpcIDJSON(id)
+                let text = current == 1
+                    ? "{\\\"matched_id\\\":\\\"n999\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.5}"
+                    : "{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.9}"
+                let wire =
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\(text)\"}}}}\n" +
+                    "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                child.emitStdout(wire)
+            }
+        }
+
+        let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
+        let stream = await client.start(generation: 1, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream)
+
+        let (_, request) = sampleNotesAndRequest()
+        do {
+            _ = try await client.match(request)
+            XCTFail("Expected MatchResponseError.invalidMatchedID")
+        } catch let error as MatchResponseError {
+            XCTAssertEqual(error, .invalidMatchedID)
+        }
+
+        let second = try await client.match(request)
+        XCTAssertEqual(second.matchedID.rawValue, "n001")
+        XCTAssertEqual(factory.spawnCount, 1)
+
+        await client.stop(generation: 2)
+    }
+
+    func testInvalidRequestRejectedBeforeIO() async throws {
+        let factory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                _ = Self.handleStandardHandshake(frame, on: child)
+            }
+        }
+
+        let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
+        let stream = await client.start(generation: 1, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream)
+
+        let (_, validRequest) = sampleNotesAndRequest()
+        let firstEntry = try XCTUnwrap(validRequest.questions.first)
+        let invalidRequests = [
+            MatchRequest(transcript: "   \n", questions: validRequest.questions),
+            MatchRequest(transcript: "質問", questions: []),
+            MatchRequest(transcript: "質問", questions: [firstEntry, firstEntry]),
+        ]
+
+        for invalid in invalidRequests {
+            do {
+                _ = try await client.match(invalid)
+                XCTFail("Expected protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+        }
+
+        let child = try XCTUnwrap(factory.children.first)
+        let promptFrames = child.sentFrames.filter { frame in
+            if case .request(_, let method, _) = frame { return method == "session/prompt" }
+            return false
+        }
+        XCTAssertTrue(promptFrames.isEmpty)
+
+        await client.stop(generation: 2)
+    }
+
+    func testCrashMidTurnFailsImmediatelyRecoversWithBackoffAndNeverReplays() async throws {
+        let factory = FakeACPChildFactory { spawnIndex in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-\(spawnIndex)") {
+                    return
+                }
+                guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                if spawnIndex == 0 {
+                    child.emitStdout("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-0\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\"}}}}\n")
+                    child.emitExit(137)
+                } else {
+                    let idStr = Self.rpcIDJSON(id)
+                    let wire =
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-\(spawnIndex)\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n003\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.92}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    child.emitStdout(wire)
+                }
+            }
+        }
+
+        let client = ACPClient(
+            childFactory: factory,
+            configuration: fastTestConfig(backoffNS: [5_000_000, 10_000_000])
+        )
+        let stream = await client.start(generation: 1, cliPath: nil)
+        var iterator = stream.makeAsyncIterator()
+
+        var reachedReady = false
+        while let status = await iterator.next() {
+            if status == .ready {
+                reachedReady = true
+                break
+            }
+        }
+        XCTAssertTrue(reachedReady)
+
+        let (_, request) = sampleNotesAndRequest()
+        do {
+            _ = try await client.match(request)
+            XCTFail("Expected processFailed on mid-turn crash")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .processFailed)
+        }
+
+        var recoveredReady = false
+        while let status = await iterator.next() {
+            if status == .ready {
+                recoveredReady = true
+                break
+            }
+        }
+        XCTAssertTrue(recoveredReady)
+        XCTAssertEqual(factory.spawnCount, 2)
+
+        // Verify expired question was NOT replayed automatically on the recovered child.
+        let recoveredChild = factory.children[1]
+        let replayedPrompts = recoveredChild.sentFrames.filter { frame in
+            if case .request(_, let method, _) = frame { return method == "session/prompt" }
+            return false
+        }
+        XCTAssertTrue(replayedPrompts.isEmpty)
+
+        // Future question succeeds on recovered child.
+        let futureResult = try await client.match(request)
+        XCTAssertEqual(futureResult.matchedID.rawValue, "n003")
+
+        await client.stop(generation: 2)
+    }
+
+    func testCancellationQuarantinesOutputDrainsAndAllowsNextTurn() async throws {
+        struct CancelState {
+            var firstPromptRPCID: ACPRPCID?
+            var firstChildRef: FakeACPChild?
+            var promptCounter: Int = 0
+        }
+        let stateBox = LockedBox(CancelState())
+
+        let factory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child) {
+                    return
+                }
+                if case .notification(let method, _) = frame, method == "session/cancel" {
+                    // Leave quarantined briefly so caller can observe .unavailable before terminal arrives.
+                    return
+                }
+                guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                let idx = stateBox.withLock { state -> Int in
+                    state.promptCounter += 1
+                    if state.promptCounter == 1 {
+                        state.firstPromptRPCID = id
+                        state.firstChildRef = child
+                    }
+                    return state.promptCounter
+                }
+
+                if idx == 1 {
+                    child.emitStdout(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\"}}}}\n"
+                    )
+                } else {
+                    let idStr = Self.rpcIDJSON(id)
+                    child.emitStdout(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.95}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    )
+                }
+            }
+        }
+
+        let client = ACPClient(
+            childFactory: factory,
+            configuration: fastTestConfig(cancelDrainNS: 500_000_000)
+        )
+        let stream = await client.start(generation: 1, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream)
+
+        let (_, request) = sampleNotesAndRequest()
+        let matchTask = Task {
+            try await client.match(request)
+        }
+
+        try await Task.sleep(nanoseconds: 25_000_000)
+        matchTask.cancel()
+
+        do {
+            _ = try await matchTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        // While still draining cancel (quarantined), a new match immediately returns .unavailable.
+        do {
+            _ = try await client.match(request)
+            XCTFail("Expected .unavailable while quarantined")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .unavailable)
+        }
+
+        // Now deliver stale chunk + terminal cancelled response to complete drain cleanly.
+        let (childOpt, rpcIDOpt) = stateBox.withLock { ($0.firstChildRef, $0.firstPromptRPCID) }
+        let child = try XCTUnwrap(childOpt)
+        let rpcID = try XCTUnwrap(rpcIDOpt)
+        let idStr = Self.rpcIDJSON(rpcID)
+        child.emitStdout(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"STALE_CHUNK\"}}}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"cancelled\"}}\n"
+        )
+
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let nextResult = try await client.match(request)
+        XCTAssertEqual(nextResult.matchedID.rawValue, "n001")
+        XCTAssertEqual(factory.spawnCount, 1)
+
+        let sawCancel = child.sentFrames.contains { frame in
+            if case .notification(let method, _) = frame { return method == "session/cancel" }
+            return false
+        }
+        XCTAssertTrue(sawCancel)
+
+        await client.stop(generation: 2)
+    }
+
+    func testStuckCancellationDrainWatchdogRetiresChildAndRecovers() async throws {
+        let factory = FakeACPChildFactory { spawnIndex in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-\(spawnIndex)") {
+                    return
+                }
+                // Spawn 0 intentionally never replies to session/prompt or session/cancel.
+                if spawnIndex > 0, case .request(let id, let method, _) = frame, method == "session/prompt" {
+                    let idStr = Self.rpcIDJSON(id)
+                    child.emitStdout(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-\(spawnIndex)\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.88}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    )
+                }
+            }
+        }
+
+        let client = ACPClient(
+            childFactory: factory,
+            configuration: fastTestConfig(cancelDrainNS: 25_000_000, backoffNS: [10_000_000])
+        )
+        let stream = await client.start(generation: 1, cliPath: nil)
+        var iterator = stream.makeAsyncIterator()
+
+        while let status = await iterator.next() {
+            if status == .ready { break }
+        }
+
+        let (_, request) = sampleNotesAndRequest()
+        let stuckTask = Task {
+            try await client.match(request)
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        stuckTask.cancel()
+        do {
+            _ = try await stuckTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        // Wait for drain watchdog retirement and recovery to .ready on fresh child.
+        var recovered = false
+        while let status = await iterator.next() {
+            if status == .ready {
+                recovered = true
+                break
+            }
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(factory.spawnCount, 2)
+        XCTAssertTrue(factory.children[0].isTerminated)
+
+        let selection = try await client.match(request)
+        XCTAssertEqual(selection.matchedID.rawValue, "n001")
+
+        await client.stop(generation: 2)
+    }
+
+    func testStaleGenerationsAreIgnoredAndRestartRetiresHealthyChild() async throws {
+        let factory = FakeACPChildFactory { spawnIndex in
+            FakeACPChild { frame, child in
+                _ = Self.handleStandardHandshake(frame, on: child, sessionID: "sess-\(spawnIndex)")
+            }
+        }
+
+        let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
+        let stream2 = await client.start(generation: 2, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream2)
+        XCTAssertEqual(factory.spawnCount, 1)
+
+        // Stale start (generation 1 < 2) returns an immediately finished stream.
+        let staleStream = await client.start(generation: 1, cliPath: nil)
+        var staleStatuses: [ACPStatus] = []
+        for await status in staleStream {
+            staleStatuses.append(status)
+        }
+        XCTAssertTrue(staleStatuses.isEmpty)
+        XCTAssertEqual(factory.spawnCount, 1)
+
+        // Stale stop (generation 2 <= 2) is ignored; child remains alive.
+        await client.stop(generation: 2)
+        XCTAssertFalse(factory.children[0].isTerminated)
+
+        // Restart (generation 3 > 2) retires the healthy child and spawns a new one.
+        let stream3 = await client.restart(generation: 3, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream3)
+        XCTAssertEqual(factory.spawnCount, 2)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertTrue(factory.children[0].isTerminated)
+        XCTAssertFalse(factory.children[1].isTerminated)
+
+        // Newer stop (generation 4) tears down and is idempotent on repeat stop (generation 5).
+        await client.stop(generation: 4)
+        XCTAssertTrue(factory.children[1].isTerminated)
+        await client.stop(generation: 5)
+    }
+
+    func testPermissionRequestIsDeniedAndFailsTurnWithProtocolFailure() async throws {
+        let factory = FakeACPChildFactory { spawnIndex in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-\(spawnIndex)") {
+                    return
+                }
+                guard case .request(_, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                child.emitStdout(
+                    "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-\(spawnIndex)\"}}\n"
+                )
+            }
+        }
+
+        let client = ACPClient(childFactory: factory, configuration: fastTestConfig())
+        let stream = await client.start(generation: 1, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream)
+
+        let (_, request) = sampleNotesAndRequest()
+        do {
+            _ = try await client.match(request)
+            XCTFail("Expected protocolFailure on permission request")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .protocolFailure)
+        }
+
+        try await Task.sleep(nanoseconds: 25_000_000)
+        let firstChild = try XCTUnwrap(factory.children.first)
+        let sentDenial = firstChild.sentFrames.contains { frame in
+            frame == .response(
+                id: .int(77),
+                result: .object(["outcome": .object(["outcome": .string("cancelled")])])
+            )
+        }
+        XCTAssertTrue(sentDenial)
+
+        await client.stop(generation: 2)
+    }
+
+    func testLoggedOutOfflineAndQuotaStatusesPreserved() async {
+        let (_, request) = sampleNotesAndRequest()
+
+        // Logged out -> .loggedOut, match -> .unavailable
+        let loggedOutFactory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if case .request(let id, let method, _) = frame, method == "initialize" {
+                    let idStr = Self.rpcIDJSON(id)
+                    child.emitStdout("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}\n")
+                }
+            }
+        }
+        let loggedOutClient = ACPClient(childFactory: loggedOutFactory, configuration: fastTestConfig())
+        let s1 = await loggedOutClient.start(generation: 1, cliPath: nil)
+        XCTAssertEqual(await waitForStatus(.loggedOut, in: s1).last, .loggedOut)
+        do {
+            _ = try await loggedOutClient.match(request)
+            XCTFail("Expected unavailable")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .unavailable)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        await loggedOutClient.stop(generation: 2)
+
+        // Quota exceeded -> .quota, match -> .quotaExceeded
+        let quotaFactory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if case .request(let id, let method, _) = frame, method == "initialize" {
+                    let idStr = Self.rpcIDJSON(id)
+                    child.emitStdout("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}\n")
+                }
+            }
+        }
+        let quotaClient = ACPClient(childFactory: quotaFactory, configuration: fastTestConfig())
+        let s2 = await quotaClient.start(generation: 1, cliPath: nil)
+        XCTAssertEqual(await waitForStatus(.quota, in: s2).last, .quota)
+        do {
+            _ = try await quotaClient.match(request)
+            XCTFail("Expected quotaExceeded")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .quotaExceeded)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        await quotaClient.stop(generation: 2)
+
+        // Offline -> .offline, match -> .offline
+        let offlineFactory = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if case .request(let id, let method, _) = frame, method == "initialize" {
+                    let idStr = Self.rpcIDJSON(id)
+                    child.emitStdout("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"error\":{\"code\":-32603,\"message\":\"dial tcp: no such host\"}}\n")
+                }
+            }
+        }
+        let offlineClient = ACPClient(
+            childFactory: offlineFactory,
+            configuration: fastTestConfig(backoffNS: [500_000_000], maxFailures: 1)
+        )
+        let s3 = await offlineClient.start(generation: 1, cliPath: nil)
+        XCTAssertEqual(await waitForStatus(.offline, in: s3).last, .offline)
+        do {
+            _ = try await offlineClient.match(request)
+            XCTFail("Expected offline")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .offline)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        await offlineClient.stop(generation: 2)
+    }
+}
