@@ -166,8 +166,11 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         syncVisibility()
     }
 
-    private func syncVisibility() {
-        reportVisibility(isVisible)
+    @discardableResult
+    func syncVisibility() -> Bool {
+        let actualVisibility = isVisible
+        reportVisibility(actualVisibility)
+        return actualVisibility
     }
 
     private func reportVisibility(_ isVisible: Bool) {
@@ -221,9 +224,16 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         let maxX = max(minX, visibleFrame.maxX - frame.width)
         let clampedX = min(max(frame.origin.x, minX), maxX)
 
-        let minY = visibleFrame.minY
-        let maxY = max(minY, visibleFrame.maxY - frame.height)
-        let clampedY = min(max(frame.origin.y, minY), maxY)
+        let clampedY: CGFloat
+        if frame.height > visibleFrame.height {
+            // Pin the top edge below the menu bar so the title and transcript
+            // are never clipped above the visible frame.
+            clampedY = visibleFrame.maxY - frame.height
+        } else {
+            let minY = visibleFrame.minY
+            let maxY = visibleFrame.maxY - frame.height
+            clampedY = min(max(frame.origin.y, minY), maxY)
+        }
 
         return NSRect(
             x: clampedX.rounded(),

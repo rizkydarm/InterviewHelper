@@ -54,7 +54,7 @@ Notes:
   - Overlay appears immediately near top-center below the menu bar showing fictional Japanese sample text (`砂漠天文台の夜間当番`) with 3 numbered rows and quiet `Sample` label.
   - Menu bar shows the quote icon (`text.quote`).
   - No Dock icon appears (app runs with `.accessory` activation policy).
-  - Top-left macOS application menu stays on Terminal (or previously active app), not `InterviewHelperApp`.
+  - Top-left macOS application menu stays on Terminal (or previously active app), not `InterviewNoteHelper`.
 - **Result:** `[ ] PASS`  `[ ] FAIL`
 - **Notes:**
 
@@ -96,10 +96,10 @@ Notes:
 - **Notes:**
 
 ### Step 6 — Repeated Hide/Show × 5 & Single-Panel Reuse
-- **Action:** Toggle **Hide Overlay** → **Show Overlay** for **5 full cycles** via the menu bar. After cycle 5, open Mission Control (`Control+Up`) and inspect visible windows.
+- **Action:** Toggle **Hide Overlay** → **Show Overlay** for **5 full cycles** via the menu bar. After cycle 5, drag the visible overlay aside to confirm no duplicate panel is stacked underneath, then click **Hide Overlay** (confirm zero overlays remain) and **Show Overlay** again; optionally check Mission Control (`Control+Up`) as a secondary check (floating `NSPanel`s may not appear in Mission Control).
 - **Expected result:**
   - Menu label always stays in sync (`Hide Overlay` when visible, `Show Overlay` when hidden — never requires a double-click).
-  - Exactly **one** overlay panel exists across all 5 cycles; no duplicate, stacked, or ghost panels appear.
+  - Dragging the overlay aside reveals no second/stacked panel underneath, and hiding removes the sole overlay completely.
   - Overlay stays visible and responsive after all 5 cycles.
 - **Result:** `[ ] PASS`  `[ ] FAIL`
 - **Notes:**

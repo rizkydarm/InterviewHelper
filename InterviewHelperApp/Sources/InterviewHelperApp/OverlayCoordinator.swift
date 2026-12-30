@@ -27,13 +27,13 @@ final class OverlayCoordinator {
 
     init(panelController: OverlayPanelController) {
         self.panelController = panelController
-        self.isPanelVisible = panelController.isVisible
         self.panelController.onVisibilityChange = { [weak self] isVisible in
             guard let self, self.isPanelVisible != isVisible else {
                 return
             }
             self.isPanelVisible = isVisible
         }
+        self.isPanelVisible = self.panelController.syncVisibility()
     }
 
     var display: DisplayB {
@@ -86,7 +86,7 @@ final class OverlayCoordinator {
     }
 
     private func syncPanelVisibility() {
-        let actualVisibility = panelController.isVisible
+        let actualVisibility = panelController.syncVisibility()
         if isPanelVisible != actualVisibility {
             isPanelVisible = actualVisibility
         }
