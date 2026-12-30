@@ -14,6 +14,32 @@ struct OverlayMenuContent: View {
     }
 
     var body: some View {
+        Button("Start Interview Mode") {
+            coordinator.send(.start)
+        }
+        .disabled(coordinator.state.isRunning)
+
+        Button("Stop") {
+            coordinator.send(.stop)
+        }
+        .disabled(!coordinator.state.isRunning)
+
+        Divider()
+
+        Button("Import Notes…") {
+            coordinator.send(.importNotes)
+        }
+
+        Button("Choose agy CLI…") {
+            coordinator.send(.chooseCLI)
+        }
+
+        Button("Reset CLI Path") {
+            coordinator.send(.resetCLI)
+        }
+
+        Divider()
+
         Button(coordinator.isPanelVisible ? "Hide Overlay  ⌃⌥⌘O" : "Show Overlay  ⌃⌥⌘O") {
             coordinator.send(.shortcut(.toggleOverlay))
         }
