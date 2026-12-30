@@ -37,7 +37,7 @@ jobs:
   build:
     name: macos-build
     needs: detect
-    if: needs.detect.outputs.app == 'true'
+    if: needs.detect.outputs.app == 'true' && github.event_name == 'pull_request'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
         run: xcodebuild -version
       - name: Build app (unsigned)
         run: |
-          set -e
+          set -euo pipefail
           if ls InterviewHelperApp/*.xcodeproj >/dev/null 2>&1; then
             xcodebuild -project InterviewHelperApp/*.xcodeproj \
               -scheme InterviewHelperApp -configuration Debug \
@@ -53,3 +53,93 @@ jobs:
           else
             swift build --package-path InterviewHelperApp
           fi
+
+  package:
+    name: macos-package
+    needs: detect
+    if: needs.detect.outputs.app == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain and commit metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          sw_vers
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Commit: ${GITHUB_SHA} (short: ${SHORT_SHA}), run attempt: ${GITHUB_RUN_ATTEMPT}"
+
+      - name: Build Release (arm64)
+        id: build
+        run: |
+          set -euo pipefail
+          BUILD_FLAGS=(-c release --arch arm64 --package-path InterviewHelperApp)
+          swift build "${BUILD_FLAGS[@]}"
+          BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
+          BIN_PATH="${BIN_DIR}/InterviewHelperApp"
+          test -f "${BIN_PATH}"
+          file "${BIN_PATH}"
+          lipo -archs "${BIN_PATH}" | grep -qw arm64
+          otool -l "${BIN_PATH}" | grep -A3 LC_BUILD_VERSION || true
+          echo "bin_path=${BIN_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble bundle and validate Info.plist
+        id: bundle
+        env:
+          BIN_PATH: ${{ steps.build.outputs.bin_path }}
+        run: |
+          set -euo pipefail
+          APP_DIR="${RUNNER_TEMP}/package-stage/InterviewNoteHelper.app"
+          rm -rf "${RUNNER_TEMP}/package-stage"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+          cp "InterviewHelperApp/Resources/Info.plist" "${APP_DIR}/Contents/Info.plist"
+          plutil -lint "${APP_DIR}/Contents/Info.plist"
+
+          cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
+          chmod +x "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
+
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Ad-hoc sign and verify bundle
+        env:
+          APP_DIR: ${{ steps.bundle.outputs.app_dir }}
+        run: |
+          set -euo pipefail
+          codesign --force --sign - "${APP_DIR}"
+          codesign --verify --strict --verbose=2 "${APP_DIR}"
+
+      - name: Archive, verify clean unzip, and checksum
+        id: archive
+        env:
+          APP_DIR: ${{ steps.bundle.outputs.app_dir }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          ARTIFACT_NAME="InterviewNoteHelper-macOS26-arm64-${SHORT_SHA}"
+          ZIP_PATH="${RUNNER_TEMP}/${ARTIFACT_NAME}.zip"
+          rm -f "${ZIP_PATH}"
+
+          ditto -c -k --keepParent "${APP_DIR}" "${ZIP_PATH}"
+
+          VERIFY_DIR="${RUNNER_TEMP}/verify-unzip"
+          rm -rf "${VERIFY_DIR}"
+          mkdir -p "${VERIFY_DIR}"
+          ditto -x -k "${ZIP_PATH}" "${VERIFY_DIR}"
+          codesign --verify --strict --verbose=2 "${VERIFY_DIR}/InterviewNoteHelper.app"
+
+          shasum -a 256 "${ZIP_PATH}"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.archive.outputs.artifact_name }}
+          path: ${{ steps.archive.outputs.zip_path }}
+          retention-days: 30
+          if-no-files-found: error
