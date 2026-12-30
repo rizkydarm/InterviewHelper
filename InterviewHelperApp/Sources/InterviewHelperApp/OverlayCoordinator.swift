@@ -34,13 +34,7 @@ final class OverlayCoordinator: OverlaySurface {
     private var hasAcknowledgedRecordingScope = false
 
     @ObservationIgnored
-    private var pendingPanelState: OverlayState?
-
-    @ObservationIgnored
     private var wasSearchActive = false
-
-    @ObservationIgnored
-    private var didChooseSearchResult = false
 
     convenience init() {
         self.init(
@@ -219,32 +213,22 @@ final class OverlayCoordinator: OverlaySurface {
         if !wasSearchActive && isSearchActive {
             // Search just opened: keep the currently visible panel frozen behind search.
             wasSearchActive = true
-            didChooseSearchResult = false
-            pendingPanelState = (state.content != previousState.content) ? state : nil
             displayedContent = previousState.content
         } else if wasSearchActive && isSearchActive {
-            // Search remains active: hold the newest automatic outcome behind search.
-            pendingPanelState = state
+            // Search remains active: keep the visible panel frozen behind search.
+            displayedContent = previousState.content
         } else if wasSearchActive && !isSearchActive {
-            // Search dismissed: discard held automatic state on explicit choice,
-            // or reveal the newest outcome on dismissal without choosing.
-            let stateToDisplay: OverlayState
-            if didChooseSearchResult {
-                stateToDisplay = state
-            } else {
-                stateToDisplay = (state.content != displayedContent) ? state : (pendingPanelState ?? state)
-            }
+            // Search dismissed: always render the incoming state so resets
+            // (Stop, revoke, note replacement) cannot be overwritten by buffered state.
             wasSearchActive = false
-            didChooseSearchResult = false
-            pendingPanelState = nil
-            displayedContent = stateToDisplay.content
+            displayedContent = state.content
             panelController.update(
-                content: stateToDisplay.content,
-                textSize: stateToDisplay.textSize,
-                isRunning: stateToDisplay.isRunning,
-                audioStatus: stateToDisplay.audioStatus,
-                acpStatus: stateToDisplay.acpStatus,
-                importMessages: stateToDisplay.importMessages
+                content: state.content,
+                textSize: state.textSize,
+                isRunning: state.isRunning,
+                audioStatus: state.audioStatus,
+                acpStatus: state.acpStatus,
+                importMessages: state.importMessages
             )
         } else {
             displayedContent = state.content
@@ -304,12 +288,6 @@ final class OverlayCoordinator: OverlaySurface {
     // MARK: - Action Dispatch
 
     func send(_ action: OverlayAction) {
-        if case .chooseResult(let version, let id) = action,
-           let activeSearch = state.search,
-           version == activeSearch.version,
-           activeSearch.results.contains(where: { $0.id == id }) {
-            didChooseSearchResult = true
-        }
         if let actionSink {
             actionSink(action)
             return

@@ -108,12 +108,6 @@ actor SQLiteNoteStore: NoteStore {
             diagnostics: storedDiagnostics
         )
 
-        do {
-            try enforceRestrictivePermissions()
-        } catch {
-            throw NoteStoreError.write
-        }
-
         let newSnapshot = NoteSnapshot(
             revision: nextRevision,
             notes: parsed.notes,
@@ -512,6 +506,9 @@ actor SQLiteNoteStore: NoteStore {
             )
             try insertNotes(notes, on: db)
             try insertDiagnostics(diagnostics, on: db)
+
+            // Complete all fallible permission checks before committing so a failure rolls back cleanly.
+            try enforceRestrictivePermissions()
 
             try exec("COMMIT;", on: db)
         } catch {

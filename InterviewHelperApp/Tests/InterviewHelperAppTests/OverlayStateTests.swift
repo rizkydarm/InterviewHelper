@@ -316,6 +316,9 @@ final class OverlayStateTests: XCTestCase {
             coordinator.audioRecoveryGuidance?.contains("System Settings") ?? false
         )
         XCTAssertTrue(
+            coordinator.recordingScopeExplanation.contains("other apps")
+        )
+        XCTAssertTrue(
             coordinator.recordingScopeExplanation.contains("never uses your microphone")
         )
     }
@@ -438,5 +441,97 @@ final class OverlayStateTests: XCTestCase {
             )
         )
         XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n002"))
+    }
+
+    @MainActor
+    func testCoordinatorRendersResetStateWhenSearchClosesOnStopRevokeOrReplace() {
+        let listening = AudioStatus.listening.userFacingSummary
+        let denied = AudioStatus.failed(.denied(.systemAudio)).userFacingSummary
+        let replaceMessage = "Loaded 1 note (1 with Q) — revision 2"
+        let bufferedDisplay = makeDisplay(id: "n002", title: "BufferedMatch", candidates: [])
+        let bufferedContent = OverlayContent.selected(bufferedDisplay, fullAnswer: nil, expanded: false)
+
+        let cases: [(name: String, isRunning: Bool, audioStatus: String?, importMessages: [String])] = [
+            ("stop", false, nil, []),
+            ("revoke", false, denied, []),
+            ("replace", true, listening, [replaceMessage])
+        ]
+
+        for reset in cases {
+            let coordinator = OverlayCoordinator(
+                panelController: OverlayPanelController(),
+                hotkeys: FakeHotkeyService()
+            )
+            // Start with an empty panel.
+            coordinator.render(
+                OverlayState(
+                    content: .empty(transcript: nil, noHit: false),
+                    search: nil,
+                    isRunning: true,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: listening,
+                    acpStatus: nil,
+                    importMessages: []
+                )
+            )
+            XCTAssertNil(coordinator.displayedContent.display, reset.name)
+
+            // Open search while panel is empty.
+            coordinator.render(
+                OverlayState(
+                    content: .empty(transcript: nil, noHit: false),
+                    search: SearchState(version: 1, query: "", results: []),
+                    isRunning: true,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: listening,
+                    acpStatus: nil,
+                    importMessages: []
+                )
+            )
+
+            // Buffer a match behind the open search.
+            coordinator.render(
+                OverlayState(
+                    content: bufferedContent,
+                    search: SearchState(version: 2, query: "b", results: [Candidate(id: bufferedDisplay.id, title: bufferedDisplay.title)]),
+                    isRunning: true,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: listening,
+                    acpStatus: nil,
+                    importMessages: []
+                )
+            )
+            XCTAssertNil(coordinator.displayedContent.display, reset.name)
+
+            // Reset closes search with empty content and updated status.
+            coordinator.render(
+                OverlayState(
+                    content: .empty(transcript: nil, noHit: false),
+                    search: nil,
+                    isRunning: reset.isRunning,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: reset.audioStatus,
+                    acpStatus: nil,
+                    importMessages: reset.importMessages
+                )
+            )
+            XCTAssertFalse(coordinator.isSearchOpen, reset.name)
+            XCTAssertNil(coordinator.displayedContent.display, reset.name)
+            XCTAssertEqual(coordinator.state.isRunning, reset.isRunning, reset.name)
+            XCTAssertEqual(coordinator.audioStatus, reset.audioStatus, reset.name)
+            XCTAssertEqual(coordinator.importMessages, reset.importMessages, reset.name)
+            if reset.name == "stop" || reset.name == "revoke" {
+                let headline = OverlayView.emptyHeadline(
+                    isRunning: coordinator.state.isRunning,
+                    noHit: coordinator.isNoHit,
+                    audioStatus: coordinator.audioStatus
+                )
+                XCTAssertFalse(headline.localizedCaseInsensitiveContains("listening"), reset.name)
+            }
+        }
     }
 }

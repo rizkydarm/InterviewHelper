@@ -361,6 +361,78 @@ final class NoteStoreTests: XCTestCase {
         }
     }
 
+    func testFailedLastPermissionPassRollsBackLiveAndReopenedSnapshot() async throws {
+        final class PermissionFailureGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var armNextFailure = false
+            private var seenDirectoryAfterArm = false
+
+            func armLastPassFailure() {
+                lock.lock()
+                armNextFailure = true
+                seenDirectoryAfterArm = false
+                lock.unlock()
+            }
+
+            func check(_ url: URL) throws {
+                lock.lock()
+                defer { lock.unlock() }
+                guard armNextFailure else {
+                    return
+                }
+                // First pass after arming runs before BEGIN; fail on the second
+                // directory permission check inside the transaction before COMMIT.
+                if url.lastPathComponent != "notes.sqlite3",
+                   !url.lastPathComponent.hasPrefix("notes.sqlite3-") {
+                    if seenDirectoryAfterArm {
+                        throw NSError(domain: "TestPermissionError", code: 2)
+                    }
+                    seenDirectoryAfterArm = true
+                }
+            }
+        }
+
+        let gate = PermissionFailureGate()
+        let storeDir = tempDirectory.appendingPathComponent("perms-rollback", isDirectory: true)
+        let store = SQLiteNoteStore(
+            directory: storeDir,
+            permissionSetter: { url, mode in
+                try gate.check(url)
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: mode)],
+                    ofItemAtPath: url.path
+                )
+            }
+        )
+
+        let firstURL = try writeFixture(
+            named: "first.md",
+            content: "## Alpha\nQ: First?\n- point one\n---\nanswer one\n"
+        )
+        let initial = try await store.importFile(firstURL)
+        XCTAssertEqual(initial.revision, 1)
+        XCTAssertEqual(initial.notes.map(\.title), ["Alpha"])
+
+        let secondURL = try writeFixture(
+            named: "second.md",
+            content: "## Beta\nQ: Second?\n- point two\n---\nanswer two\n"
+        )
+        gate.armLastPassFailure()
+        do {
+            _ = try await store.importFile(secondURL)
+            XCTFail("Expected NoteStoreError.write when final pre-commit permission check fails")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .write)
+        }
+
+        let liveAfterFailure = try await store.current()
+        XCTAssertEqual(liveAfterFailure, initial)
+
+        let reopened = SQLiteNoteStore(directory: storeDir)
+        let reloadedAfterFailure = try await reopened.current()
+        XCTAssertEqual(reloadedAfterFailure, initial)
+    }
+
     private func execSQL(_ sql: String, at dbURL: URL) throws {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
