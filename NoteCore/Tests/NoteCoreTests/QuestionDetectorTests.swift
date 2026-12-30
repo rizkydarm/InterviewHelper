@@ -71,15 +71,15 @@ final class QuestionDetectorTests: XCTestCase {
 
         let volatile = TranscriptSegment(
             text: "月面図書館ではどんな工夫をしましたか？",
-            range: Duration.zero..<Duration.seconds(2)
+            range: DurationDuration.zero..<Duration.seconds(2)
         )
         XCTAssertEqual(detector.ingestVolatile(volatile), volatile)
-        XCTAssertNil(detector.ingestVolatile(TranscriptSegment(text: "   ", range: Duration.zero..<Duration.seconds(1))))
+        XCTAssertNil(detector.ingestVolatile(TranscriptSegment(text: "   ", range: DurationDuration.zero..<Duration.seconds(1))))
 
         // Even with 1 second of audio silence after volatile preview, no question is detected.
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(2),
+                range: DurationDuration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(2))
             )
@@ -100,7 +100,7 @@ final class QuestionDetectorTests: XCTestCase {
         // Active speech from 0s to 2s.
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(2),
+                range: DurationDuration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(2))
             )
@@ -109,7 +109,7 @@ final class QuestionDetectorTests: XCTestCase {
         // Final arrives 800ms later on the wall/monotonic clock, but no silent audio buffers arrived yet.
         let segment = TranscriptSegment(
             text: "強みを教えてください。",
-            range: Duration.zero..<Duration.seconds(2)
+            range: DurationDuration.zero..<Duration.seconds(2)
         )
         XCTAssertNil(detector.ingestFinal(segment, at: origin.advanced(by: .milliseconds(2800))))
 
@@ -146,14 +146,14 @@ final class QuestionDetectorTests: XCTestCase {
 
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(2),
+                range: DurationDuration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(2))
             )
         )
         let segment = TranscriptSegment(
             text: "どんな工夫をしましたか？",
-            range: Duration.zero..<Duration.seconds(2)
+            range: DurationDuration.zero..<Duration.seconds(2)
         )
         XCTAssertNil(detector.ingestFinal(segment, at: origin.advanced(by: .milliseconds(2100))))
 
@@ -194,7 +194,7 @@ final class QuestionDetectorTests: XCTestCase {
         // First clause with trailing comma (incomplete thought).
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .zero..<Duration.milliseconds(1500),
+                range: Duration.zero..<Duration.milliseconds(1500),
                 isSpeechActive: true,
                 at: origin.advanced(by: .milliseconds(1500))
             )
@@ -203,7 +203,7 @@ final class QuestionDetectorTests: XCTestCase {
             detector.ingestFinal(
                 TranscriptSegment(
                     text: "月面図書館のプロジェクトで、",
-                    range: .zero..<Duration.milliseconds(1500)
+                    range: Duration.zero..<Duration.milliseconds(1500)
                 ),
                 at: origin.advanced(by: .milliseconds(1600))
             )
@@ -249,7 +249,7 @@ final class QuestionDetectorTests: XCTestCase {
             DetectedQuestion(
                 segment: TranscriptSegment(
                     text: "月面図書館のプロジェクトで、どんな工夫をしましたか？",
-                    range: .zero..<Duration.milliseconds(3600)
+                    range: Duration.zero..<Duration.milliseconds(3600)
                 ),
                 speechEnd: origin.advanced(by: .milliseconds(3600)),
                 detectedEnd: detectedAt
@@ -263,14 +263,14 @@ final class QuestionDetectorTests: XCTestCase {
 
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(1),
+                range: DurationDuration.zero..<Duration.seconds(1),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(1))
             )
         )
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "ありがとうございます。", range: Duration.zero..<Duration.seconds(1)),
+                TranscriptSegment(text: "ありがとうございます。", range: DurationDuration.zero..<Duration.seconds(1)),
                 at: origin.advanced(by: .milliseconds(1100))
             )
         )
@@ -405,11 +405,11 @@ final class QuestionDetectorTests: XCTestCase {
 
         let firstSegment = TranscriptSegment(
             text: "強みを教えてください。",
-            range: Duration.zero..<Duration.seconds(2)
+            range: DurationDuration.zero..<Duration.seconds(2)
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(2),
+                range: DurationDuration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(2))
             )
@@ -459,7 +459,7 @@ final class QuestionDetectorTests: XCTestCase {
         // Initial partial final followed by recognizer re-emitting an expanded final over the same origin.
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "月面図書館では", range: Duration.zero..<Duration.seconds(1)),
+                TranscriptSegment(text: "月面図書館では", range: DurationDuration.zero..<Duration.seconds(1)),
                 at: origin.advanced(by: .seconds(1))
             )
         )
@@ -467,7 +467,7 @@ final class QuestionDetectorTests: XCTestCase {
             detector.ingestFinal(
                 TranscriptSegment(
                     text: "月面図書館ではどんな工夫をしましたか？",
-                    range: Duration.zero..<Duration.seconds(2)
+                    range: DurationDuration.zero..<Duration.seconds(2)
                 ),
                 at: origin.advanced(by: .seconds(2))
             )
@@ -475,7 +475,7 @@ final class QuestionDetectorTests: XCTestCase {
 
         // Duplicate of earlier part before emission is ignored.
         let dupPart = detector.ingestFinalOutcome(
-            TranscriptSegment(text: "月面図書館では", range: Duration.zero..<Duration.seconds(1)),
+            TranscriptSegment(text: "月面図書館では", range: DurationDuration.zero..<Duration.seconds(1)),
             at: origin.advanced(by: .milliseconds(2050))
         )
         XCTAssertNil(dupPart.acceptedSegment)
@@ -491,7 +491,7 @@ final class QuestionDetectorTests: XCTestCase {
             detected?.segment,
             TranscriptSegment(
                 text: "月面図書館ではどんな工夫をしましたか？",
-                range: Duration.zero..<Duration.seconds(2)
+                range: DurationDuration.zero..<Duration.seconds(2)
             )
         )
     }
@@ -500,10 +500,10 @@ final class QuestionDetectorTests: XCTestCase {
         var detector = QuestionDetector()
         let origin = ContinuousClock().now
 
-        let seg = TranscriptSegment(text: "強みを教えてください。", range: Duration.zero..<Duration.seconds(2))
+        let seg = TranscriptSegment(text: "強みを教えてください。", range: DurationDuration.zero..<Duration.seconds(2))
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(2),
+                range: DurationDuration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(2))
             )
@@ -523,7 +523,7 @@ final class QuestionDetectorTests: XCTestCase {
         let newOrigin = origin.advanced(by: .seconds(10))
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: Duration.zero..<Duration.seconds(2),
+                range: DurationDuration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: newOrigin.advanced(by: .seconds(2))
             )
@@ -544,20 +544,20 @@ final class QuestionDetectorTests: XCTestCase {
         // Statement 1: completed Japanese full stop + 1s silence (< 2s maxMergeGap).
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .zero..<.seconds(1),
+                range: Duration.zero..<Duration.seconds(1),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(1))
             )
         )
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "ありがとうございます。", range: .zero..<.seconds(1)),
+                TranscriptSegment(text: "ありがとうございます。", range: Duration.zero..<Duration.seconds(1)),
                 at: origin.advanced(by: .milliseconds(1050))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(1)..<.seconds(2),
+                range: Duration.seconds(1)..<Duration.seconds(2),
                 isSpeechActive: false,
                 at: origin.advanced(by: .seconds(2))
             )
@@ -566,20 +566,20 @@ final class QuestionDetectorTests: XCTestCase {
         // Statement 2: another completed statement + 1s silence.
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(2)..<.seconds(3),
+                range: Duration.seconds(2)..<Duration.seconds(3),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(3))
             )
         )
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "承知しました。", range: .seconds(2)..<.seconds(3)),
+                TranscriptSegment(text: "承知しました。", range: Duration.seconds(2)..<Duration.seconds(3)),
                 at: origin.advanced(by: .milliseconds(3050))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(3)..<.seconds(4),
+                range: Duration.seconds(3)..<Duration.seconds(4),
                 isSpeechActive: false,
                 at: origin.advanced(by: .seconds(4))
             )
@@ -588,20 +588,20 @@ final class QuestionDetectorTests: XCTestCase {
         // Statement 3: unpunctuated completed polite statement + 1s silence.
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(4)..<.seconds(5),
+                range: Duration.seconds(4)..<Duration.seconds(5),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(5))
             )
         )
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "なるほどよく分かりました", range: .seconds(4)..<.seconds(5)),
+                TranscriptSegment(text: "なるほどよく分かりました", range: Duration.seconds(4)..<Duration.seconds(5)),
                 at: origin.advanced(by: .milliseconds(5050))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(5)..<.seconds(6),
+                range: Duration.seconds(5)..<Duration.seconds(6),
                 isSpeechActive: false,
                 at: origin.advanced(by: .seconds(6))
             )
@@ -610,20 +610,20 @@ final class QuestionDetectorTests: XCTestCase {
         // Actual interview question starts at 6s.
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(6)..<.seconds(8),
+                range: Duration.seconds(6)..<Duration.seconds(8),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(8))
             )
         )
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "強みは何ですか？", range: .seconds(6)..<.seconds(8)),
+                TranscriptSegment(text: "強みは何ですか？", range: Duration.seconds(6)..<Duration.seconds(8)),
                 at: origin.advanced(by: .milliseconds(8050))
             )
         )
         let detectedAt = origin.advanced(by: .milliseconds(8500))
         let detected = detector.ingestAudioActivity(
-            range: .seconds(8)..<.milliseconds(8500),
+            range: Duration.seconds(8)..<Duration.milliseconds(8500),
             isSpeechActive: false,
             at: detectedAt
         )
@@ -631,7 +631,7 @@ final class QuestionDetectorTests: XCTestCase {
         XCTAssertEqual(
             detected,
             DetectedQuestion(
-                segment: TranscriptSegment(text: "強みは何ですか？", range: .seconds(6)..<.seconds(8)),
+                segment: TranscriptSegment(text: "強みは何ですか？", range: Duration.seconds(6)..<Duration.seconds(8)),
                 speechEnd: origin.advanced(by: .seconds(8)),
                 detectedEnd: detectedAt
             )
@@ -645,28 +645,28 @@ final class QuestionDetectorTests: XCTestCase {
         // Audio timeline: Question A [0, 2s), qualifying 700ms silence [2s, 2.7s), Speech B [2.7s, 4.5s).
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .zero..<.seconds(2),
+                range: Duration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(2))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(2)..<.milliseconds(2700),
+                range: Duration.seconds(2)..<Duration.milliseconds(2700),
                 isSpeechActive: false,
                 at: origin.advanced(by: .milliseconds(2700))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .milliseconds(2700)..<.milliseconds(4500),
+                range: Duration.milliseconds(2700)..<Duration.milliseconds(4500),
                 isSpeechActive: true,
                 at: origin.advanced(by: .milliseconds(4500))
             )
         )
 
         // Delayed final for Question A arrives AFTER Speech B has already begun!
-        let questionA = TranscriptSegment(text: "強みは何ですか？", range: .zero..<.seconds(2))
+        let questionA = TranscriptSegment(text: "強みは何ですか？", range: Duration.zero..<Duration.seconds(2))
         let detectedAtA = origin.advanced(by: .milliseconds(4600))
         let detectedA = detector.ingestFinal(questionA, at: detectedAtA)
         XCTAssertEqual(
@@ -679,11 +679,11 @@ final class QuestionDetectorTests: XCTestCase {
         )
 
         // Speech B final arrives and later gets its own 500ms silence -> emits exact Question B only.
-        let questionB = TranscriptSegment(text: "志望動機をお聞かせください。", range: .milliseconds(2700)..<.milliseconds(4500))
+        let questionB = TranscriptSegment(text: "志望動機をお聞かせください。", range: Duration.milliseconds(2700)..<Duration.milliseconds(4500))
         XCTAssertNil(detector.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4700))))
         let detectedAtB = origin.advanced(by: .seconds(5))
         let detectedB = detector.ingestAudioActivity(
-            range: .milliseconds(4500)..<.seconds(5),
+            range: Duration.milliseconds(4500)..<Duration.seconds(5),
             isSpeechActive: false,
             at: detectedAtB
         )
@@ -710,38 +710,38 @@ final class QuestionDetectorTests: XCTestCase {
         // Unfinished fragment [0, 3s) followed by question [3.5s, 5.5s): combined span 5.5s > 4s maxUtteranceDuration.
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .zero..<.seconds(3),
+                range: Duration.zero..<Duration.seconds(3),
                 isSpeechActive: true,
                 at: origin.advanced(by: .seconds(3))
             )
         )
         XCTAssertNil(
             detector.ingestFinal(
-                TranscriptSegment(text: "えーと前の話題について、", range: .zero..<.seconds(3)),
+                TranscriptSegment(text: "えーと前の話題について、", range: Duration.zero..<Duration.seconds(3)),
                 at: origin.advanced(by: .milliseconds(3100))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .seconds(3)..<.milliseconds(3500),
+                range: Duration.seconds(3)..<Duration.milliseconds(3500),
                 isSpeechActive: false,
                 at: origin.advanced(by: .milliseconds(3500))
             )
         )
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .milliseconds(3500)..<.milliseconds(5500),
+                range: Duration.milliseconds(3500)..<Duration.milliseconds(5500),
                 isSpeechActive: true,
                 at: origin.advanced(by: .milliseconds(5500))
             )
         )
         let question = TranscriptSegment(
             text: "どんな工夫をしましたか？",
-            range: .milliseconds(3500)..<.milliseconds(5500)
+            range: Duration.milliseconds(3500)..<Duration.milliseconds(5500)
         )
         XCTAssertNil(detector.ingestFinal(question, at: origin.advanced(by: .milliseconds(5600))))
         let detected = detector.ingestAudioActivity(
-            range: .milliseconds(5500)..<.seconds(6),
+            range: Duration.milliseconds(5500)..<Duration.seconds(6),
             isSpeechActive: false,
             at: origin.advanced(by: .seconds(6))
         )
@@ -755,21 +755,21 @@ final class QuestionDetectorTests: XCTestCase {
         let speechObservedAt = origin.advanced(by: .seconds(2))
         XCTAssertNil(
             detector.ingestAudioActivity(
-                range: .zero..<.seconds(2),
+                range: Duration.zero..<Duration.seconds(2),
                 isSpeechActive: true,
                 observedAt: speechObservedAt,
                 detectedAt: speechObservedAt
             )
         )
 
-        let question = TranscriptSegment(text: "強みを教えてください。", range: .zero..<.seconds(2))
+        let question = TranscriptSegment(text: "強みを教えてください。", range: Duration.zero..<Duration.seconds(2))
         XCTAssertNil(detector.ingestFinal(question, at: origin.advanced(by: .milliseconds(2100))))
 
         // Qualifying silent buffer captured at 2.5s but queued for 800ms before detector ingests it at 3.3s.
         let silentObservedAt = origin.advanced(by: .milliseconds(2500))
         let detectedAt = origin.advanced(by: .milliseconds(3300))
         let detected = detector.ingestAudioActivity(
-            range: .seconds(2)..<.milliseconds(2500),
+            range: Duration.seconds(2)..<Duration.milliseconds(2500),
             isSpeechActive: false,
             observedAt: silentObservedAt,
             detectedAt: detectedAt

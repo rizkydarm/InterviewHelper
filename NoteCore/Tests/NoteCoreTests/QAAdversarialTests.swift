@@ -323,16 +323,16 @@ final class QAAdversarialTests: XCTestCase {
     func testQuestionDetectorDoesNotEmitOnTrailingCommaOrWithoutSilence() {
         var detector = QuestionDetector()
         let t0 = ContinuousClock().now
-        let segComma = TranscriptSegment(text: "前のプロジェクトでは、", range: .seconds(0)..<.seconds(1))
+        let segComma = TranscriptSegment(text: "前のプロジェクトでは、", range: Duration.seconds(0)..<Duration.seconds(1))
         XCTAssertNil(detector.ingestFinal(segComma, at: t0))
-        XCTAssertNil(detector.ingestAudioActivity(range: .seconds(1)..<.seconds(2), isSpeechActive: false, at: t0.advanced(by: .seconds(2))))
+        XCTAssertNil(detector.ingestAudioActivity(range: Duration.seconds(1)..<Duration.seconds(2), isSpeechActive: false, at: t0.advanced(by: .seconds(2))))
 
-        let segQ = TranscriptSegment(text: "どんな工夫をしましたか？", range: .seconds(2)..<.seconds(3))
+        let segQ = TranscriptSegment(text: "どんな工夫をしましたか？", range: Duration.seconds(2)..<Duration.seconds(3))
         XCTAssertNil(detector.ingestFinal(segQ, at: t0.advanced(by: .seconds(3))))
         // Only 400ms silence (< 500ms threshold)
-        XCTAssertNil(detector.ingestAudioActivity(range: .seconds(3)..<.milliseconds(3400), isSpeechActive: false, at: t0.advanced(by: .milliseconds(3400))))
+        XCTAssertNil(detector.ingestAudioActivity(range: Duration.seconds(3)..<Duration.milliseconds(3400), isSpeechActive: false, at: t0.advanced(by: .milliseconds(3400))))
         // Reaching 500ms silence emits once.
-        let detected = detector.ingestAudioActivity(range: .milliseconds(3400)..<.milliseconds(3500), isSpeechActive: false, at: t0.advanced(by: .milliseconds(3500)))
+        let detected = detector.ingestAudioActivity(range: Duration.milliseconds(3400)..<Duration.milliseconds(3500), isSpeechActive: false, at: t0.advanced(by: .milliseconds(3500)))
         XCTAssertNotNil(detected)
     }
 
@@ -340,14 +340,14 @@ final class QAAdversarialTests: XCTestCase {
     func testQuestionDetectorAllowsSameTextInNewRange() {
         var detector = QuestionDetector()
         let t0 = ContinuousClock().now
-        let first = TranscriptSegment(text: "強みは何ですか？", range: .seconds(0)..<.seconds(1))
+        let first = TranscriptSegment(text: "強みは何ですか？", range: Duration.seconds(0)..<Duration.seconds(1))
         _ = detector.ingestFinal(first, at: t0)
-        let emitted1 = detector.ingestAudioActivity(range: .seconds(1)..<.milliseconds(1600), isSpeechActive: false, at: t0.advanced(by: .milliseconds(1600)))
+        let emitted1 = detector.ingestAudioActivity(range: Duration.seconds(1)..<Duration.milliseconds(1600), isSpeechActive: false, at: t0.advanced(by: .milliseconds(1600)))
         XCTAssertNotNil(emitted1)
 
-        let repeatSeg = TranscriptSegment(text: "強みは何ですか？", range: .seconds(5)..<.seconds(6))
+        let repeatSeg = TranscriptSegment(text: "強みは何ですか？", range: Duration.seconds(5)..<Duration.seconds(6))
         _ = detector.ingestFinal(repeatSeg, at: t0.advanced(by: .seconds(6)))
-        let emitted2 = detector.ingestAudioActivity(range: .seconds(6)..<.milliseconds(6600), isSpeechActive: false, at: t0.advanced(by: .milliseconds(6600)))
+        let emitted2 = detector.ingestAudioActivity(range: Duration.seconds(6)..<Duration.milliseconds(6600), isSpeechActive: false, at: t0.advanced(by: .milliseconds(6600)))
         XCTAssertNotNil(emitted2)
     }
 
@@ -355,13 +355,13 @@ final class QAAdversarialTests: XCTestCase {
     func testQuestionDetectorAllowsDifferentTextContainedInEmittedRange() {
         var detector = QuestionDetector()
         let t0 = ContinuousClock().now
-        let first = TranscriptSegment(text: "強みは何ですか？", range: .seconds(0)..<.seconds(4))
+        let first = TranscriptSegment(text: "強みは何ですか？", range: Duration.seconds(0)..<Duration.seconds(4))
         _ = detector.ingestFinal(first, at: t0)
-        let emitted1 = detector.ingestAudioActivity(range: .seconds(4)..<.seconds(5), isSpeechActive: false, at: t0.advanced(by: .seconds(5)))
+        let emitted1 = detector.ingestAudioActivity(range: Duration.seconds(4)..<Duration.seconds(5), isSpeechActive: false, at: t0.advanced(by: .seconds(5)))
         XCTAssertNotNil(emitted1)
 
         // Duplicate-drop requires normalized text equality: different normalized text in a contained range is accepted.
-        let differentContained = TranscriptSegment(text: "別の質問ですか？", range: .seconds(1)..<.seconds(3))
+        let differentContained = TranscriptSegment(text: "別の質問ですか？", range: Duration.seconds(1)..<Duration.seconds(3))
         let outcome = detector.ingestFinalOutcome(differentContained, at: t0.advanced(by: .seconds(5)))
         XCTAssertEqual(outcome.acceptedSegment, differentContained)
         XCTAssertNotNil(outcome.detectedQuestion)

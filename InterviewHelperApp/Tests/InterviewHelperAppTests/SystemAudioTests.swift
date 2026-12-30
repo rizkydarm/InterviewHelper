@@ -232,10 +232,10 @@ final class SystemAudioTests: XCTestCase {
         let session = try XCTUnwrap(backend.session(for: 1))
 
         // Identical volatile previews are coalesced.
-        let v1 = TranscriptSegment(text: "月面図書館では", range: .zero..<.seconds(1))
+        let v1 = TranscriptSegment(text: "月面図書館では", range: Duration.zero..<Duration.seconds(1))
         session.send(.volatile(v1))
         session.send(.volatile(v1))
-        let v2 = TranscriptSegment(text: "月面図書館ではどんな工夫を", range: .zero..<.milliseconds(1500))
+        let v2 = TranscriptSegment(text: "月面図書館ではどんな工夫を", range: Duration.zero..<Duration.milliseconds(1500))
         session.send(.volatile(v2))
 
         let ev1 = await iterator.next()
@@ -246,18 +246,18 @@ final class SystemAudioTests: XCTestCase {
         // Active audio followed by finalized question + 500ms silent audio emits .final then .questionEnd.
         let finalSeg = TranscriptSegment(
             text: "月面図書館ではどんな工夫をしましたか？",
-            range: .zero..<.seconds(2)
+            range: Duration.zero..<Duration.seconds(2)
         )
         let speechEndInstant = origin.advanced(by: .seconds(2))
         let detectedInstant = origin.advanced(by: .milliseconds(2500))
 
-        session.send(.activity(range: .zero..<.seconds(2), isSpeechActive: true, observedAt: speechEndInstant))
+        session.send(.activity(range: Duration.zero..<Duration.seconds(2), isSpeechActive: true, observedAt: speechEndInstant))
         clock.advance(by: .milliseconds(2100))
         session.send(.final(finalSeg))
         // Repeated callback for same range must not emit a duplicate final or question.
         session.send(.final(finalSeg))
         clock.advance(by: .milliseconds(400))
-        session.send(.activity(range: .seconds(2)..<.milliseconds(2500), isSpeechActive: false, observedAt: detectedInstant))
+        session.send(.activity(range: Duration.seconds(2)..<Duration.milliseconds(2500), isSpeechActive: false, observedAt: detectedInstant))
 
         let finalEvent = await iterator.next()
         XCTAssertEqual(finalEvent, .final(finalSeg))
@@ -493,7 +493,7 @@ final class SystemAudioTests: XCTestCase {
         await service.stop(generation: 5)
 
         // Generation 5 is still alive and delivering events.
-        let seg = TranscriptSegment(text: "確認テストですか？", range: .zero..<.seconds(1))
+        let seg = TranscriptSegment(text: "確認テストですか？", range: Duration.zero..<Duration.seconds(1))
         session1.send(.volatile(seg))
         let g3 = await iter1.next()
         XCTAssertEqual(g3, .volatile(seg))
@@ -512,7 +512,7 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(g7, .status(.listening))
 
         // Late callback sent to old session1 cannot leak into generation 6.
-        session1.send(.volatile(TranscriptSegment(text: "古いコールバック", range: .seconds(2)..<.seconds(3))))
+        session1.send(.volatile(TranscriptSegment(text: "古いコールバック", range: Duration.seconds(2)..<Duration.seconds(3))))
 
         await service.stop(generation: 7)
         let g8 = await iter2.next()
@@ -748,11 +748,11 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(st2, .status(.listening))
 
         let session = try XCTUnwrap(backend.session(for: 1))
-        let segment = TranscriptSegment(text: "強みは何ですか？", range: .zero..<.seconds(2))
+        let segment = TranscriptSegment(text: "強みは何ですか？", range: Duration.zero..<Duration.seconds(2))
 
         let speechObservedAt = origin.advanced(by: .seconds(2))
         clock.advance(by: .seconds(2))
-        session.send(.activity(range: .zero..<.seconds(2), isSpeechActive: true, observedAt: speechObservedAt))
+        session.send(.activity(range: Duration.zero..<Duration.seconds(2), isSpeechActive: true, observedAt: speechObservedAt))
 
         clock.advance(by: .milliseconds(100))
         session.send(.final(segment))
@@ -763,7 +763,7 @@ final class SystemAudioTests: XCTestCase {
         let silentObservedAt = origin.advanced(by: .milliseconds(2500))
         clock.advance(by: .milliseconds(1200)) // clock.now == origin + 3300ms
         let expectedDetectedAt = origin.advanced(by: .milliseconds(3300))
-        session.send(.activity(range: .seconds(2)..<.milliseconds(2500), isSpeechActive: false, observedAt: silentObservedAt))
+        session.send(.activity(range: Duration.seconds(2)..<Duration.milliseconds(2500), isSpeechActive: false, observedAt: silentObservedAt))
 
         let questionEvent = await iter.next()
         XCTAssertEqual(

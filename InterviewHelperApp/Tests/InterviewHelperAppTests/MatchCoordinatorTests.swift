@@ -667,7 +667,7 @@ final class MatchCoordinatorTests: XCTestCase {
         speechLead: Duration = .milliseconds(500)
     ) -> DetectedQuestion {
         DetectedQuestion(
-            segment: TranscriptSegment(text: text, range: .zero..<.seconds(2)),
+            segment: TranscriptSegment(text: text, range: Duration.zero..<Duration.seconds(2)),
             speechEnd: detectedEnd.advanced(by: .zero - speechLead),
             detectedEnd: detectedEnd
         )
@@ -783,7 +783,7 @@ final class MatchCoordinatorTests: XCTestCase {
         await waitUntil { await h.audio.startGenerations == [1] }
 
         // Volatile preview updates transcript only without creating a match request.
-        await h.audio.emit(.volatile(TranscriptSegment(text: "月面図書館では…", range: .zero..<.seconds(1))), generation: 1)
+        await h.audio.emit(.volatile(TranscriptSegment(text: "月面図書館では…", range: Duration.zero..<Duration.seconds(1))), generation: 1)
         await waitUntil { h.surface.latestState?.content == .empty(transcript: "月面図書館では…", noHit: false) }
         let requestsAfterVolatile = await h.transport.receivedRequests
         XCTAssertTrue(requestsAfterVolatile.isEmpty)
@@ -1291,7 +1291,7 @@ final class MatchCoordinatorTests: XCTestCase {
         let detectedAt1 = origin.advanced(by: .milliseconds(3300))
         h.clock.set(detectedAt1)
         let delayedActivityQuestion = DetectedQuestion(
-            segment: TranscriptSegment(text: "月面図書館ではどんな工夫をしましたか？", range: .zero..<.seconds(2)),
+            segment: TranscriptSegment(text: "月面図書館ではどんな工夫をしましたか？", range: Duration.zero..<Duration.seconds(2)),
             speechEnd: origin.advanced(by: .seconds(2)),
             detectedEnd: detectedAt1
         )
@@ -1314,7 +1314,7 @@ final class MatchCoordinatorTests: XCTestCase {
         let deliveredAt2 = origin.advanced(by: .milliseconds(10_800)) // 800ms delivery delay
         h.clock.set(deliveredAt2)
         let delayedDeliveryQuestion = DetectedQuestion(
-            segment: TranscriptSegment(text: "防塵カバーについて教えてください。", range: .seconds(8)..<.seconds(10)),
+            segment: TranscriptSegment(text: "防塵カバーについて教えてください。", range: Duration.seconds(8)..<Duration.seconds(10)),
             speechEnd: origin.advanced(by: .milliseconds(9500)),
             detectedEnd: detectedAt2
         )
