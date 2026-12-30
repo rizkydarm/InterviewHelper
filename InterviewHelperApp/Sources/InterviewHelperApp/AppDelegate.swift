@@ -2,7 +2,26 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let coordinator = OverlayCoordinator()
+    let coordinator: OverlayCoordinator
+    let matchCoordinator: MatchCoordinator
+
+    private var isTerminating = false
+    private var hasCompletedShutdown = false
+
+    override init() {
+        let overlayCoordinator = OverlayCoordinator()
+        self.coordinator = overlayCoordinator
+        self.matchCoordinator = MatchCoordinator(
+            transport: ACPClient(),
+            audio: SystemAudioService(),
+            store: SQLiteNoteStore(),
+            settings: DefaultsSettingsStore(),
+            picker: AppImportPicker(),
+            surface: overlayCoordinator,
+            clock: SystemMatchClock()
+        )
+        super.init()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -10,6 +29,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
-        coordinator.showOverlay()
+        matchCoordinator.launch()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if hasCompletedShutdown {
+            return .terminateNow
+        }
+        guard !isTerminating else {
+            return .terminateLater
+        }
+        isTerminating = true
+
+        Task { @MainActor [weak self] in
+            guard let self else {
+                NSApplication.shared.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            await self.matchCoordinator.shutdown()
+            self.hasCompletedShutdown = true
+            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
