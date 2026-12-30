@@ -31,6 +31,23 @@ per commit:
 Agent-authored work keeps the agent name in the commit subject or
 body so authorship stays auditable in history.
 
+## Project management
+
+- Sol (PM) owns the plan, sequencing, and triage; Muse (Director)
+  owns dispatch, verification, merging, and the local registry.
+- GitHub Issues are the team board. Planned work is one issue per
+  task with an `agent:*` owner label, acceptance criteria,
+  dependencies, and a milestone per phase (Phase 0 = milestone 1,
+  issues #1-#8). Status: open = backlog, branch created = in
+  progress (comment the branch name), merged + CI green = closed.
+- Bugs and errors found by anyone become a `bug` issue using the
+  template: reproduction steps and evidence are mandatory, personal
+  data and secrets are forbidden. Add `blocker` when dependent work
+  cannot proceed, `needs-user-decision` when only the user can
+  unblock, `mac-verify` when proof must come from the user's Mac.
+- Decisions that change locked requirements are recorded in
+  docs/REQUIREMENTS.md, not only in issue comments.
+
 ## Pull requests and review
 
 - Internal agent work merges through Muse's verification gate, not
