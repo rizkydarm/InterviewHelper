@@ -46,7 +46,7 @@ extension AudioPermission {
     var prePromptExplanation: String {
         switch self {
         case .systemAudio:
-            return "InterviewNoteHelper needs Screen & System Audio Recording access to hear Zoom playback locally. It never captures screen frames, never uses your microphone, and never saves audio."
+            return "InterviewNoteHelper needs Screen & System Audio Recording access to hear system audio playback from Zoom and other apps locally. It never captures screen frames, never uses your microphone, and never saves audio."
         case .speech:
             return "InterviewNoteHelper needs local Speech Recognition access to transcribe Japanese interview audio on-device."
         }
@@ -83,7 +83,7 @@ extension AudioFailure {
         case .assets:
             return "Japanese speech model download failed. Check network connectivity and retry Start Interview Mode. Manual search remains available."
         case .capture:
-            return "System audio capture stopped unexpectedly. Verify Zoom playback and Screen & System Audio Recording access, then retry Start Interview Mode."
+            return "System audio capture stopped unexpectedly. Verify system audio playback and Screen & System Audio Recording access, then retry Start Interview Mode."
         case .conversion:
             return "Captured system audio format could not be converted for local transcription. Retry Start Interview Mode."
         case .discontinuity:
