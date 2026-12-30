@@ -503,6 +503,8 @@ final class MatchCoordinatorTests: XCTestCase {
     @MainActor
     private func waitUntil(
         timeoutIterations: Int = 200,
+        file: StaticString = #filePath,
+        line: UInt = #line,
         condition: @MainActor () async -> Bool
     ) async {
         for _ in 0..<timeoutIterations {
@@ -512,6 +514,7 @@ final class MatchCoordinatorTests: XCTestCase {
             await Task.yield()
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
+        XCTFail("waitUntil timed out after \(timeoutIterations) iterations", file: file, line: line)
     }
 
     @MainActor
@@ -875,7 +878,9 @@ final class MatchCoordinatorTests: XCTestCase {
         h.clock.set(t1)
         await h.audio.emit(.questionEnd(makeDetectedQuestion(text: "砂嵐の日の対応は？", at: t1)), generation: 1)
         await waitUntil {
-            await h.transport.pendingMatchCount() == 2 && (await h.transport.wasMatchCancelled(at: 0))
+            let pending = await h.transport.pendingMatchCount()
+            let cancelled = await h.transport.wasMatchCancelled(at: 0)
+            return pending == 2 && cancelled
         }
 
         // Open search while Q2 is matching -> phase becomes .manual; slot/answer commands ignored while focused.

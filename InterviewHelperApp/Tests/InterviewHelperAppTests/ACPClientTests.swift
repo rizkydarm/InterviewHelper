@@ -809,7 +809,8 @@ final class ACPClientTests: XCTestCase {
         }
         let loggedOutClient = ACPClient(childFactory: loggedOutFactory, configuration: fastTestConfig())
         let s1 = await loggedOutClient.start(generation: 1, cliPath: nil)
-        XCTAssertEqual(await waitForStatus(.loggedOut, in: s1).last, .loggedOut)
+        let loggedOutStatuses = await waitForStatus(.loggedOut, in: s1)
+        XCTAssertEqual(loggedOutStatuses.last, .loggedOut)
         do {
             _ = try await loggedOutClient.match(request)
             XCTFail("Expected unavailable")
@@ -831,7 +832,8 @@ final class ACPClientTests: XCTestCase {
         }
         let quotaClient = ACPClient(childFactory: quotaFactory, configuration: fastTestConfig())
         let s2 = await quotaClient.start(generation: 1, cliPath: nil)
-        XCTAssertEqual(await waitForStatus(.quota, in: s2).last, .quota)
+        let quotaStatuses = await waitForStatus(.quota, in: s2)
+        XCTAssertEqual(quotaStatuses.last, .quota)
         do {
             _ = try await quotaClient.match(request)
             XCTFail("Expected quotaExceeded")
@@ -856,7 +858,8 @@ final class ACPClientTests: XCTestCase {
             configuration: fastTestConfig(backoffNS: [500_000_000], maxFailures: 1)
         )
         let s3 = await offlineClient.start(generation: 1, cliPath: nil)
-        XCTAssertEqual(await waitForStatus(.offline, in: s3).last, .offline)
+        let offlineStatuses = await waitForStatus(.offline, in: s3)
+        XCTAssertEqual(offlineStatuses.last, .offline)
         do {
             _ = try await offlineClient.match(request)
             XCTFail("Expected offline")
