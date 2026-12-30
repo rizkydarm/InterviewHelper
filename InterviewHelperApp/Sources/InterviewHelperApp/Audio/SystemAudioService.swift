@@ -374,6 +374,9 @@ actor SystemAudioService: InterviewAudioService {
                 }
             )
         } catch is CancellationError {
+            if isCurrent(generation: generation), !Task.isCancelled {
+                await failCurrentSession(generation: generation, failure: .assets)
+            }
             return
         } catch let failure as AudioFailure {
             if isCurrent(generation: generation) {
@@ -402,6 +405,9 @@ actor SystemAudioService: InterviewAudioService {
             )
         } catch is CancellationError {
             await prepared.cancel()
+            if isCurrent(generation: generation), !Task.isCancelled {
+                await failCurrentSession(generation: generation, failure: .capture)
+            }
             return
         } catch let failure as AudioFailure {
             await prepared.cancel()
@@ -514,16 +520,43 @@ actor SystemAudioService: InterviewAudioService {
         guard var session = activeSession, session.generation == generation else {
             return
         }
+        // Separate audio signal observation time from the detection instant stamped by the service clock.
+        let detectedAt = clock.now
         let detected = session.detector.ingestAudioActivity(
             range: range,
             isSpeechActive: isSpeechActive,
-            at: observedAt
+            observedAt: observedAt,
+            detectedAt: detectedAt
         )
         activeSession = session
 
         if let question = detected {
             sink.emitEvent(.questionEnd(question))
         }
+    }
+}
+
+// MARK: - Weak Stop Relay
+
+/// Breaks the session -> proxy -> callback -> session retain cycle by storing only a weak
+/// target reference and allowing deterministic detachment on every exit path.
+final class CaptureSessionStopRelay<Target: AnyObject & Sendable>: @unchecked Sendable {
+    private struct Box: @unchecked Sendable {
+        weak var target: Target?
+    }
+
+    private let lock = OSAllocatedUnfairLock<Box>(initialState: Box(target: nil))
+
+    func attach(_ target: Target) {
+        lock.withLock { $0.target = target }
+    }
+
+    func detach() {
+        lock.withLock { $0.target = nil }
+    }
+
+    func currentTarget() -> Target? {
+        lock.withLock { $0.target }
     }
 }
 
@@ -570,6 +603,7 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
     private let proxy: ScreenCaptureAudioOutputProxy
     private let bridge: AudioInputBridge
     private let analyzer: SpeechAnalyzer
+    private let stopRelay: CaptureSessionStopRelay<LiveAudioCaptureSession>
     private let lock: OSAllocatedUnfairLock<State>
 
     init(
@@ -577,6 +611,7 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
         proxy: ScreenCaptureAudioOutputProxy,
         bridge: AudioInputBridge,
         analyzer: SpeechAnalyzer,
+        stopRelay: CaptureSessionStopRelay<LiveAudioCaptureSession>,
         signals: AsyncStream<LiveTranscriptSignal>,
         signalContinuation: AsyncStream<LiveTranscriptSignal>.Continuation
     ) {
@@ -584,6 +619,7 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
         self.proxy = proxy
         self.bridge = bridge
         self.analyzer = analyzer
+        self.stopRelay = stopRelay
         self.signals = signals
         self.lock = OSAllocatedUnfairLock(
             initialState: State(
@@ -593,6 +629,10 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
                 resultsTask: nil
             )
         )
+    }
+
+    deinit {
+        stopRelay.detach()
     }
 
     func attachTasks(
@@ -642,8 +682,12 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
         }
 
         guard snapshot.shouldTearDown else {
+            stopRelay.detach()
             return
         }
+
+        // 0. Detach stream stop relay immediately so no late delegate callback retains or fires into this session.
+        stopRelay.detach()
 
         // 1. Stop ScreenCaptureKit delivery and detach audio-only output.
         do {
@@ -763,7 +807,10 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
                     supporting: [transcriber]
                 )
             } catch is CancellationError {
-                throw CancellationError()
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                throw AudioFailure.assets
             } catch {
                 throw AudioFailure.assets
             }
@@ -783,7 +830,10 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
                 do {
                     try await installationRequest.downloadAndInstall()
                 } catch is CancellationError {
-                    throw CancellationError()
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    throw AudioFailure.assets
                 } catch {
                     throw AudioFailure.assets
                 }
@@ -808,7 +858,10 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
             try await analyzer.prepareToAnalyze(in: analyzerFormat)
         } catch is CancellationError {
             await analyzer.cancelAndFinishNow()
-            throw CancellationError()
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw AudioFailure.analysis
         } catch {
             await analyzer.cancelAndFinishNow()
             throw AudioFailure.analysis
@@ -836,7 +889,10 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
                 onScreenWindowsOnly: false
             )
         } catch is CancellationError {
-            throw CancellationError()
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw AudioFailure.capture
         } catch {
             throw ScreenCaptureAudioOutputProxy.classifyStreamError(error)
         }
@@ -873,13 +929,12 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
             bufferingPolicy: .unbounded
         )
 
-        let streamStopGate = OSAllocatedUnfairLock<LiveAudioCaptureSession?>(initialState: nil)
+        let stopRelay = CaptureSessionStopRelay<LiveAudioCaptureSession>()
         let proxy = ScreenCaptureAudioOutputProxy(
             generation: generation,
             bridge: bridge,
             onStreamStopped: { _, failure in
-                let session = streamStopGate.withLock { $0 }
-                session?.emitSignal(.failure(failure))
+                stopRelay.currentTarget()?.emitSignal(.failure(failure))
             }
         )
 
@@ -891,6 +946,7 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
                 sampleHandlerQueue: bridge.processingQueue
             )
         } catch {
+            stopRelay.detach()
             bridge.close()
             signalContinuation.finish()
             throw AudioFailure.capture
@@ -901,27 +957,31 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
             proxy: proxy,
             bridge: bridge,
             analyzer: context.analyzer,
+            stopRelay: stopRelay,
             signals: signalStream,
             signalContinuation: signalContinuation
         )
-        streamStopGate.withLock { $0 = session }
+        stopRelay.attach(session)
 
         do {
             try await context.analyzer.start(inputSequence: bridge.analyzerInputs)
         } catch is CancellationError {
             await session.stop()
-            throw CancellationError()
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw AudioFailure.analysis
         } catch {
             await session.stop()
             throw AudioFailure.analysis
         }
 
-        let bridgeTask = Task<Void, Never> {
+        let bridgeTask = Task<Void, Never> { [weak session] in
             for await event in bridge.events {
                 if Task.isCancelled { return }
                 switch event {
                 case .activity(let range, let isSpeechActive, let observedAt):
-                    session.emitSignal(
+                    session?.emitSignal(
                         .activity(
                             range: range,
                             isSpeechActive: isSpeechActive,
@@ -929,16 +989,16 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
                         )
                     )
                 case .failure(let failure):
-                    session.emitSignal(.failure(failure))
+                    session?.emitSignal(.failure(failure))
                     return
                 }
             }
             if !Task.isCancelled {
-                session.emitSignal(.endedUnexpectedly)
+                session?.emitSignal(.endedUnexpectedly)
             }
         }
 
-        let resultsTask = Task<Void, Never> {
+        let resultsTask = Task<Void, Never> { [weak session] in
             do {
                 for try await result in context.transcriber.results {
                     if Task.isCancelled { return }
@@ -947,19 +1007,22 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
                         range: Self.makeDurationRange(from: result.range)
                     )
                     if result.isFinal {
-                        session.emitSignal(.final(segment))
+                        session?.emitSignal(.final(segment))
                     } else {
-                        session.emitSignal(.volatile(segment))
+                        session?.emitSignal(.volatile(segment))
                     }
                 }
                 if !Task.isCancelled {
-                    session.emitSignal(.endedUnexpectedly)
+                    session?.emitSignal(.endedUnexpectedly)
                 }
             } catch is CancellationError {
+                if !Task.isCancelled {
+                    session?.emitSignal(.failure(.analysis))
+                }
                 return
             } catch {
                 if !Task.isCancelled {
-                    session.emitSignal(.failure(.analysis))
+                    session?.emitSignal(.failure(.analysis))
                 }
             }
         }
@@ -970,7 +1033,10 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
             try await stream.startCapture()
         } catch is CancellationError {
             await session.stop()
-            throw CancellationError()
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw AudioFailure.capture
         } catch {
             await session.stop()
             throw ScreenCaptureAudioOutputProxy.classifyStreamError(error)

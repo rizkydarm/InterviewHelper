@@ -26,6 +26,51 @@ struct ACPClientConfiguration: Sendable, Equatable {
 }
 
 actor ACPClient: ACPTransport {
+    /// Atomic write fence checked at the final dispatch point right before writing to child stdin.
+    private final class WriteGate: @unchecked Sendable {
+        private enum State {
+            case open
+            case dispatched
+            case invalidated
+        }
+
+        private let lock = NSLock()
+        private var state: State = .open
+
+        /// Marks this write invalidated if it has not yet been dispatched.
+        /// Returns `true` iff the write was prevented before dispatch.
+        func invalidateIfUnsent() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            switch state {
+            case .open:
+                state = .invalidated
+                return true
+            case .dispatched:
+                return false
+            case .invalidated:
+                return true
+            }
+        }
+
+        /// Atomically acquires dispatch ownership immediately before writing to stdin.
+        func tryAcquireForDispatch() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard state == .open else {
+                return false
+            }
+            state = .dispatched
+            return true
+        }
+
+        var wasDispatched: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return state == .dispatched
+        }
+    }
+
     private struct HandshakeRPCFailure: Error, Sendable {
         let error: ACPRPCError
     }
@@ -42,12 +87,16 @@ actor ACPClient: ACPTransport {
         let token: ACPGenerationToken
         let rpcID: ACPRPCID
         var reducer: ACPTurnReducer
+        let writeGate: WriteGate
         var continuation: CheckedContinuation<MatchSelection, Error>?
     }
 
     private struct DrainingTurn {
         let token: ACPGenerationToken
         var reducer: ACPTurnReducer
+        let cancelWriteGate: WriteGate
+        var terminalReceived: Bool = false
+        var cancelWriteSettled: Bool = false
         var watchdogTask: Task<Void, Never>?
     }
 
@@ -75,6 +124,7 @@ actor ACPClient: ACPTransport {
     private let childFactory: any ACPChildFactory
     private let configuration: ACPClientConfiguration
     private let sleep: @Sendable (UInt64) async throws -> Void
+    private let encodePrompt: @Sendable (ACPRPCID, String, String) async throws -> Data
 
     private var latestCommandGeneration: UInt64? = nil
     private var desiredCLIPath: String? = nil
@@ -84,20 +134,33 @@ actor ACPClient: ACPTransport {
     private var incarnationCounter: UInt64 = 0
     private var turnCounter: UInt64 = 0
     private var rpcIDCounter: Int64 = 0
+    private var retirementCounter: UInt64 = 0
     private var consecutiveRecoveryFailures: Int = 0
 
     private var incarnation: Incarnation? = nil
     private var startupTask: Task<Void, Never>? = nil
     private var recoveryTask: Task<Void, Never>? = nil
+    private var retiringChildTasks: [UInt64: Task<Void, Never>] = [:]
 
     private var finishedTurnResults: [ACPGenerationToken: Result<MatchSelection, Error>] = [:]
     private var finishedHandshakeResults: [HandshakeResultKey: Result<ACPJSONValue, Error>] = [:]
+
+    var finishedTurnResultCount: Int {
+        finishedTurnResults.count
+    }
+
+    var activeRetiringChildCount: Int {
+        retiringChildTasks.count
+    }
 
     init() {
         self.childFactory = LiveACPChildFactory()
         self.configuration = .default
         self.sleep = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
+        }
+        self.encodePrompt = { id, sessionID, text in
+            try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
         }
     }
 
@@ -106,11 +169,15 @@ actor ACPClient: ACPTransport {
         configuration: ACPClientConfiguration = .default,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
+        },
+        encodePrompt: @escaping @Sendable (ACPRPCID, String, String) async throws -> Data = { id, sessionID, text in
+            try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
         }
     ) {
         self.childFactory = childFactory
         self.configuration = configuration
         self.sleep = sleep
+        self.encodePrompt = encodePrompt
     }
 
     // MARK: - ACPTransport lifecycle
@@ -121,23 +188,16 @@ actor ACPClient: ACPTransport {
         }
 
         latestCommandGeneration = generation
-        let stream = replaceStatusStream()
-
-        if var current = incarnation,
-           desiredCLIPath == cliPath,
-           (status == .ready || status == .starting) {
-            current.commandGeneration = generation
-            incarnation = current
-            statusContinuation?.yield(status)
-            return stream
-        }
-
         desiredCLIPath = cliPath
         consecutiveRecoveryFailures = 0
+        let stream = replaceStatusStream()
+
+        // Always replace any existing incarnation (including a handshaking one) on a newer start
+        // generation so rapid Stop/Start or reversed command delivery never strands a handshake.
         cancelBackgroundTasks()
         let oldChild = detachIncarnation(failingWaitersWith: MatchTransportError.unavailable)
         if let oldChild {
-            Task { await oldChild.terminate() }
+            scheduleChildRetirement(oldChild)
         }
 
         status = .starting
@@ -161,7 +221,7 @@ actor ACPClient: ACPTransport {
         cancelBackgroundTasks()
         let oldChild = detachIncarnation(failingWaitersWith: MatchTransportError.unavailable)
         if let oldChild {
-            Task { await oldChild.terminate() }
+            scheduleChildRetirement(oldChild)
         }
 
         status = .starting
@@ -180,9 +240,14 @@ actor ACPClient: ACPTransport {
         latestCommandGeneration = generation
         desiredCLIPath = nil
         consecutiveRecoveryFailures = 0
+        let priorStartup = startupTask
         cancelBackgroundTasks()
 
         let oldChild = detachIncarnation(failingWaitersWith: MatchTransportError.unavailable)
+        if let oldChild {
+            scheduleChildRetirement(oldChild)
+        }
+
         if status != .stopped {
             status = .stopped
             statusContinuation?.yield(.stopped)
@@ -190,8 +255,16 @@ actor ACPClient: ACPTransport {
         statusContinuation?.finish()
         statusContinuation = nil
 
-        if let oldChild {
-            await oldChild.terminate()
+        if let priorStartup {
+            await priorStartup.value
+        }
+
+        // Await ALL retiring children (not only the most recently attached child).
+        while latestCommandGeneration == generation && !retiringChildTasks.isEmpty {
+            let pending = Array(retiringChildTasks.values)
+            for task in pending {
+                await task.value
+            }
         }
     }
 
@@ -206,6 +279,8 @@ actor ACPClient: ACPTransport {
         } catch {
             throw MatchTransportError.protocolFailure
         }
+
+        try Task.checkCancellation()
 
         guard var current = incarnation else {
             throw transportErrorForUnavailableState()
@@ -223,17 +298,7 @@ actor ACPClient: ACPTransport {
             turn: turnID
         )
 
-        let payload: Data
-        do {
-            payload = try ACPFrameEncoder.encodeSessionPrompt(
-                id: rpcID,
-                sessionID: sessionID,
-                text: validated.promptText
-            )
-        } catch {
-            throw MatchTransportError.protocolFailure
-        }
-
+        let writeGate = WriteGate()
         let reducer = ACPTurnReducer(
             generation: token,
             sessionID: sessionID,
@@ -248,6 +313,7 @@ actor ACPClient: ACPTransport {
                 token: token,
                 rpcID: rpcID,
                 reducer: reducer,
+                writeGate: writeGate,
                 continuation: nil
             )
         )
@@ -255,19 +321,78 @@ actor ACPClient: ACPTransport {
         let child = current.child
 
         return try await withTaskCancellationHandler {
-            Task {
-                do {
-                    try await child.write(payload)
-                } catch {
-                    await self.handleTurnWriteFailure(token: token)
-                }
-            }
-            return try await awaitTurnResult(token: token)
+            try await self.executeBusyTurn(
+                token: token,
+                rpcID: rpcID,
+                sessionID: sessionID,
+                promptText: validated.promptText,
+                child: child,
+                writeGate: writeGate
+            )
         } onCancel: {
+            _ = writeGate.invalidateIfUnsent()
             Task {
                 await self.cancelTurn(token: token)
             }
         }
+    }
+
+    private func executeBusyTurn(
+        token: ACPGenerationToken,
+        rpcID: ACPRPCID,
+        sessionID: String,
+        promptText: String,
+        child: any ACPChildProcess,
+        writeGate: WriteGate
+    ) async throws -> MatchSelection {
+        if Task.isCancelled {
+            _ = writeGate.invalidateIfUnsent()
+            cancelTurn(token: token, waiterAlreadyCancelled: true)
+            finishedTurnResults.removeValue(forKey: token)
+            throw CancellationError()
+        }
+
+        let payload: Data
+        do {
+            payload = try await encodePrompt(rpcID, sessionID, promptText)
+        } catch is CancellationError {
+            _ = writeGate.invalidateIfUnsent()
+            cancelTurn(token: token, waiterAlreadyCancelled: true)
+            finishedTurnResults.removeValue(forKey: token)
+            throw CancellationError()
+        } catch {
+            _ = writeGate.invalidateIfUnsent()
+            failUnsentActiveTurn(token: token)
+            finishedTurnResults.removeValue(forKey: token)
+            throw MatchTransportError.protocolFailure
+        }
+
+        if Task.isCancelled {
+            _ = writeGate.invalidateIfUnsent()
+            cancelTurn(token: token, waiterAlreadyCancelled: true)
+            finishedTurnResults.removeValue(forKey: token)
+            throw CancellationError()
+        }
+
+        guard isTurnStillBusy(token: token) else {
+            _ = writeGate.invalidateIfUnsent()
+            finishedTurnResults.removeValue(forKey: token)
+            throw Task.isCancelled ? CancellationError() : MatchTransportError.unavailable
+        }
+
+        Task {
+            do {
+                try await child.write(payload, shouldSend: {
+                    writeGate.tryAcquireForDispatch()
+                })
+            } catch is CancellationError {
+                // Prompt write was fenced before reaching child stdin.
+                return
+            } catch {
+                await self.handleTurnWriteFailure(token: token)
+            }
+        }
+        return try await awaitTurnResult(token: token)
     }
 
     // MARK: - Startup and handshake
@@ -292,7 +417,7 @@ actor ACPClient: ACPTransport {
         }
 
         guard latestCommandGeneration == commandGeneration else {
-            await spawned.child.terminate()
+            scheduleChildRetirement(spawned.child)
             return
         }
 
@@ -537,11 +662,35 @@ actor ACPClient: ACPTransport {
 
     // MARK: - Turn waiting and cancellation
 
+    private func isTurnStillBusy(token: ACPGenerationToken) -> Bool {
+        guard let current = incarnation,
+              current.id == token.incarnation,
+              case .busy(_, let turn) = current.phase,
+              turn.token == token else {
+            return false
+        }
+        return true
+    }
+
+    private func failUnsentActiveTurn(token: ACPGenerationToken) {
+        guard var current = incarnation,
+              current.id == token.incarnation,
+              case .busy(let sessionID, let turn) = current.phase,
+              turn.token == token else {
+            return
+        }
+        current.phase = .ready(sessionID: sessionID)
+        incarnation = current
+    }
+
     private func awaitTurnResult(token: ACPGenerationToken) async throws -> MatchSelection {
         if Task.isCancelled {
+            cancelTurn(token: token, waiterAlreadyCancelled: true)
             finishedTurnResults.removeValue(forKey: token)
-            cancelTurn(token: token)
             throw CancellationError()
+        }
+        defer {
+            finishedTurnResults.removeValue(forKey: token)
         }
         return try await withCheckedThrowingContinuation { continuation in
             attachTurnWaiter(continuation, for: token)
@@ -571,7 +720,7 @@ actor ACPClient: ACPTransport {
         incarnation = current
     }
 
-    private func cancelTurn(token: ACPGenerationToken) {
+    private func cancelTurn(token: ACPGenerationToken, waiterAlreadyCancelled: Bool = false) {
         guard var current = incarnation,
               current.id == token.incarnation,
               case .busy(let sessionID, var turn) = current.phase,
@@ -581,8 +730,23 @@ actor ACPClient: ACPTransport {
 
         let continuation = turn.continuation
         turn.continuation = nil
+
+        // If the prompt was fenced before reaching child stdin, nothing was sent on the wire:
+        // skip session/cancel and immediately restore the session to .ready.
+        if turn.writeGate.invalidateIfUnsent() {
+            current.phase = .ready(sessionID: sessionID)
+            incarnation = current
+            if let continuation {
+                continuation.resume(throwing: CancellationError())
+            } else if !waiterAlreadyCancelled {
+                finishedTurnResults[token] = .failure(CancellationError())
+            }
+            return
+        }
+
         turn.reducer.beginCancellation()
 
+        let cancelWriteGate = WriteGate()
         let watchdog = Task { [sleep = self.sleep, timeout = self.configuration.cancelDrainTimeoutNanoseconds] in
             do {
                 try await sleep(timeout)
@@ -597,6 +761,9 @@ actor ACPClient: ACPTransport {
             turn: DrainingTurn(
                 token: token,
                 reducer: turn.reducer,
+                cancelWriteGate: cancelWriteGate,
+                terminalReceived: false,
+                cancelWriteSettled: false,
                 watchdogTask: watchdog
             )
         )
@@ -604,7 +771,7 @@ actor ACPClient: ACPTransport {
 
         if let continuation {
             continuation.resume(throwing: CancellationError())
-        } else {
+        } else if !waiterAlreadyCancelled {
             finishedTurnResults[token] = .failure(CancellationError())
         }
 
@@ -612,10 +779,34 @@ actor ACPClient: ACPTransport {
         Task {
             do {
                 let cancelData = try ACPFrameEncoder.encodeSessionCancel(sessionID: sessionID)
-                try await child.write(cancelData)
+                try await child.write(cancelData, shouldSend: {
+                    cancelWriteGate.tryAcquireForDispatch()
+                })
+                await self.handleCancelWriteSettled(token: token)
+            } catch is CancellationError {
+                await self.handleCancelWriteSettled(token: token)
             } catch {
                 await self.handleCancelWriteFailure(token: token)
             }
+        }
+    }
+
+    private func handleCancelWriteSettled(token: ACPGenerationToken) {
+        guard var current = incarnation,
+              current.id == token.incarnation,
+              case .drainingCancel(let sessionID, var draining) = current.phase,
+              draining.token == token else {
+            return
+        }
+        draining.cancelWriteSettled = true
+        if draining.terminalReceived {
+            draining.watchdogTask?.cancel()
+            draining.watchdogTask = nil
+            current.phase = .ready(sessionID: sessionID)
+            incarnation = current
+        } else {
+            current.phase = .drainingCancel(sessionID: sessionID, turn: draining)
+            incarnation = current
         }
     }
 
@@ -626,6 +817,7 @@ actor ACPClient: ACPTransport {
               draining.token == token else {
             return
         }
+        _ = draining.cancelWriteGate.invalidateIfUnsent()
         retireIncarnation(expectedID: token.incarnation, newStatus: .error(.processFailed), scheduleRecovery: true)
     }
 
@@ -636,6 +828,7 @@ actor ACPClient: ACPTransport {
               draining.token == token else {
             return
         }
+        _ = draining.cancelWriteGate.invalidateIfUnsent()
         retireIncarnation(expectedID: token.incarnation, newStatus: .error(.processFailed), scheduleRecovery: true)
     }
 
@@ -772,6 +965,42 @@ actor ACPClient: ACPTransport {
             }
 
         case .busy(let sessionID, var turn):
+            // An uncorrelated error response makes the active stream state ambiguous; retire incarnation.
+            if case .errorResponse(let id, let rpcError) = frame, id == nil {
+                let category = ACPHandshakeParser.classifyError(rpcError)
+                switch category {
+                case .loggedOut:
+                    retireIncarnation(
+                        expectedID: incarnationID,
+                        newStatus: .loggedOut,
+                        waiterError: MatchTransportError.unavailable,
+                        scheduleRecovery: false
+                    )
+                case .offline:
+                    retireIncarnation(
+                        expectedID: incarnationID,
+                        newStatus: .offline,
+                        waiterError: MatchTransportError.offline,
+                        scheduleRecovery: true
+                    )
+                case .quotaExceeded:
+                    retireIncarnation(
+                        expectedID: incarnationID,
+                        newStatus: .quota,
+                        waiterError: MatchTransportError.quotaExceeded,
+                        scheduleRecovery: false
+                    )
+                case .cancelled, .protocolFailure:
+                    retireIncarnation(
+                        expectedID: incarnationID,
+                        newStatus: .error(.protocolFailure),
+                        waiterError: MatchTransportError.protocolFailure,
+                        scheduleRecovery: true
+                    )
+                }
+                return
+            }
+
             let step = turn.reducer.receive(frame, generation: turn.token)
             if let reply = step.reply {
                 sendWireReply(reply, on: current.child)
@@ -835,7 +1064,7 @@ actor ACPClient: ACPTransport {
                         resolveActiveTurn(&turn, with: .failure(MatchTransportError.protocolFailure))
                     }
 
-                case .responseTooLarge, .toolOrPermissionRejected:
+                case .responseTooLarge, .toolOrPermissionRejected, .malformedNotification:
                     // Turn is still in-flight on the wire; retire incarnation rather than reusing an ambiguous stream.
                     retireIncarnation(
                         expectedID: incarnationID,
@@ -847,6 +1076,19 @@ actor ACPClient: ACPTransport {
             }
 
         case .drainingCancel(let sessionID, var draining):
+            // An uncorrelated error during cancel drain leaves the stream ambiguous:
+            // never reopen the session on an uncorrelated frame; retire this incarnation.
+            if case .errorResponse(let id, _) = frame, id == nil {
+                _ = draining.cancelWriteGate.invalidateIfUnsent()
+                draining.watchdogTask?.cancel()
+                retireIncarnation(
+                    expectedID: incarnationID,
+                    newStatus: .error(.protocolFailure),
+                    scheduleRecovery: true
+                )
+                return
+            }
+
             let step = draining.reducer.receive(frame, generation: draining.token)
             if let reply = step.reply {
                 sendWireReply(reply, on: current.child)
@@ -854,10 +1096,22 @@ actor ACPClient: ACPTransport {
 
             switch step.outcome {
             case .cancelled:
-                draining.watchdogTask?.cancel()
-                draining.watchdogTask = nil
-                current.phase = .ready(sessionID: sessionID)
-                incarnation = current
+                draining.terminalReceived = true
+                // Fence session/cancel if it has not yet reached stdin.
+                if draining.cancelWriteGate.invalidateIfUnsent() {
+                    draining.cancelWriteSettled = true
+                }
+                if draining.cancelWriteSettled {
+                    draining.watchdogTask?.cancel()
+                    draining.watchdogTask = nil
+                    current.phase = .ready(sessionID: sessionID)
+                    incarnation = current
+                } else {
+                    // Cancel write is already in flight on stdin: hold session quarantined
+                    // until the write settles so a late session/cancel can never hit the next turn.
+                    current.phase = .drainingCancel(sessionID: sessionID, turn: draining)
+                    incarnation = current
+                }
             default:
                 current.phase = .drainingCancel(sessionID: sessionID, turn: draining)
                 incarnation = current
@@ -895,7 +1149,7 @@ actor ACPClient: ACPTransport {
 
         let oldChild = detachIncarnation(failingWaitersWith: waiterError)
         if let oldChild {
-            Task { await oldChild.terminate() }
+            scheduleChildRetirement(oldChild)
         }
 
         if latestCommandGeneration == commandGeneration && status != .stopped {
@@ -904,6 +1158,20 @@ actor ACPClient: ACPTransport {
                 scheduleRecovery(for: commandGeneration, cliPath: cliPath)
             }
         }
+    }
+
+    private func scheduleChildRetirement(_ child: any ACPChildProcess) {
+        retirementCounter &+= 1
+        let retirementID = retirementCounter
+        let task = Task { [weak self] in
+            await child.terminate()
+            await self?.clearRetiringChildTask(id: retirementID)
+        }
+        retiringChildTasks[retirementID] = task
+    }
+
+    private func clearRetiringChildTask(id: UInt64) {
+        retiringChildTasks.removeValue(forKey: id)
     }
 
     private func detachIncarnation(failingWaitersWith error: Error) -> (any ACPChildProcess)? {
@@ -923,8 +1191,10 @@ actor ACPClient: ACPTransport {
                 finishedHandshakeResults[key] = .failure(error)
             }
         case .busy(_, var turn):
+            _ = turn.writeGate.invalidateIfUnsent()
             resolveActiveTurn(&turn, with: .failure(error))
         case .drainingCancel(_, let draining):
+            _ = draining.cancelWriteGate.invalidateIfUnsent()
             draining.watchdogTask?.cancel()
         case .ready:
             break

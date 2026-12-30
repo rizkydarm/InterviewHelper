@@ -1,5 +1,6 @@
 import Foundation
 import NoteCore
+import os
 
 enum MatchPhase: Sendable, Equatable {
     case idle
@@ -80,40 +81,118 @@ struct ActiveQuestionState {
     }
 }
 
-/// Off-main-actor worker for CPU-bound request projection and local keyword ranking.
-actor LiveMatchWorker {
-    init() {}
+/// Lock-protected monotonic version tracker used to skip obsolete queued search work
+/// without hopping back to the main actor.
+final class LatestVersionTracker: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
-    func prepareRequest(transcript: String, notes: [Note]) -> MatchRequest? {
-        MatchRequest.live(transcript: transcript, notes: notes)
+    func set(_ version: UInt64) {
+        lock.withLock { $0 = version }
     }
 
-    func rankLocal(query: String, in notes: [Note], limit: Int) -> [RankedNote] {
-        KeywordMatcher.rank(query, in: notes, limit: limit)
+    func matches(_ version: UInt64) -> Bool {
+        lock.withLock { $0 == version }
     }
+}
 
-    func rankSearchCandidates(query: String, in notes: [Note]) -> [Candidate] {
-        let limit = notes.count
-        guard limit > 0 else {
-            return []
-        }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return []
-        }
+/// Off-main-actor execution boundary separating ACP request preparation, local fallback ranking,
+/// and manual search ranking so independent work never serializes behind one actor.
+protocol LiveMatchWorkExecutor: Sendable {
+    func prepareRequest(transcript: String, notes: [Note]) async -> MatchRequest?
+    func rankLocal(query: String, in notes: [Note], limit: Int) async -> [RankedNote]
+    func rankSearchCandidates(
+        query: String,
+        in notes: [Note],
+        version: UInt64,
+        isCurrent: @escaping @Sendable (UInt64) -> Bool
+    ) async -> [Candidate]?
+}
 
-        let ranked = KeywordMatcher.rank(trimmed, in: notes, limit: limit)
-        var byID: [NoteID: Note] = [:]
-        byID.reserveCapacity(notes.count)
-        for note in notes {
-            byID[note.id] = note
-        }
-
-        return ranked.compactMap { entry in
-            guard let note = byID[entry.id] else {
+/// Independent off-main-actor workers so slow local ranking or obsolete manual searches
+/// cannot block ACP request preparation.
+struct ConcurrentLiveMatchWorker: LiveMatchWorkExecutor {
+    private actor RequestPreparer {
+        func prepare(transcript: String, notes: [Note]) -> MatchRequest? {
+            guard !Task.isCancelled else {
                 return nil
             }
-            return Candidate(id: note.id, title: note.title)
+            return MatchRequest.live(transcript: transcript, notes: notes)
         }
+    }
+
+    private actor LocalRanker {
+        func rank(query: String, in notes: [Note], limit: Int) -> [RankedNote] {
+            guard !Task.isCancelled else {
+                return []
+            }
+            return KeywordMatcher.rank(query, in: notes, limit: limit)
+        }
+    }
+
+    private actor SearchRanker {
+        func rank(
+            query: String,
+            in notes: [Note],
+            version: UInt64,
+            isCurrent: @Sendable (UInt64) -> Bool
+        ) -> [Candidate]? {
+            guard !Task.isCancelled, isCurrent(version) else {
+                return nil
+            }
+            let limit = notes.count
+            guard limit > 0 else {
+                return []
+            }
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return []
+            }
+
+            let ranked = KeywordMatcher.rank(trimmed, in: notes, limit: limit)
+            guard !Task.isCancelled, isCurrent(version) else {
+                return nil
+            }
+
+            var byID: [NoteID: Note] = [:]
+            byID.reserveCapacity(notes.count)
+            for note in notes {
+                byID[note.id] = note
+            }
+
+            return ranked.compactMap { entry in
+                guard let note = byID[entry.id] else {
+                    return nil
+                }
+                return Candidate(id: note.id, title: note.title)
+            }
+        }
+    }
+
+    private let requestPreparer = RequestPreparer()
+    private let localRanker = LocalRanker()
+    private let searchRanker = SearchRanker()
+
+    init() {}
+
+    func prepareRequest(transcript: String, notes: [Note]) async -> MatchRequest? {
+        await requestPreparer.prepare(transcript: transcript, notes: notes)
+    }
+
+    func rankLocal(query: String, in notes: [Note], limit: Int) async -> [RankedNote] {
+        await localRanker.rank(query: query, in: notes, limit: limit)
+    }
+
+    func rankSearchCandidates(
+        query: String,
+        in notes: [Note],
+        version: UInt64,
+        isCurrent: @escaping @Sendable (UInt64) -> Bool
+    ) async -> [Candidate]? {
+        await searchRanker.rank(
+            query: query,
+            in: notes,
+            version: version,
+            isCurrent: isCurrent
+        )
     }
 }

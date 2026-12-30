@@ -365,16 +365,16 @@ final class QuestionDetectorTests: XCTestCase {
         XCTAssertNil(normalizedDup.acceptedSegment)
         XCTAssertNil(normalizedDup.detectedQuestion)
 
-        // Contained sub-range callback within the already-emitted range.
-        let subRangeDup = detector.ingestFinalOutcome(
+        // Contained sub-range callback with identical normalized text is dropped as a duplicate.
+        let subRangeSameTextDup = detector.ingestFinalOutcome(
             TranscriptSegment(
-                text: "どんな工夫をしましたか？",
-                range: Duration.seconds(2)..<Duration.seconds(3)
+                text: "月面図書館ではどんな工夫をしましたか",
+                range: Duration.milliseconds(1100)..<Duration.milliseconds(2900)
             ),
             at: origin.advanced(by: .milliseconds(3900))
         )
-        XCTAssertNil(subRangeDup.acceptedSegment)
-        XCTAssertNil(subRangeDup.detectedQuestion)
+        XCTAssertNil(subRangeSameTextDup.acceptedSegment)
+        XCTAssertNil(subRangeSameTextDup.detectedQuestion)
 
         // Overlapping range with identical normalized text.
         let overlappingDup = detector.ingestFinalOutcome(
@@ -386,6 +386,17 @@ final class QuestionDetectorTests: XCTestCase {
         )
         XCTAssertNil(overlappingDup.acceptedSegment)
         XCTAssertNil(overlappingDup.detectedQuestion)
+
+        // Contained sub-range with DIFFERENT normalized text is NOT dropped (requires normalized text equality).
+        let differentTextContained = TranscriptSegment(
+            text: "別の質問をしてもいいですか？",
+            range: Duration.seconds(2)..<Duration.seconds(3)
+        )
+        let acceptedDifferent = detector.ingestFinalOutcome(
+            differentTextContained,
+            at: origin.advanced(by: .milliseconds(3960))
+        )
+        XCTAssertEqual(acceptedDifferent.acceptedSegment, differentTextContained)
     }
 
     func testGenuineRepeatInNewRangeIsEligible() {
@@ -524,5 +535,253 @@ final class QuestionDetectorTests: XCTestCase {
             at: newOrigin.advanced(by: .milliseconds(2500))
         )
         XCTAssertEqual(detected?.segment, seg)
+    }
+
+    func testCompletedStatementsSeparatedBySilenceDoNotChainIntoLaterQuestion() {
+        var detector = QuestionDetector()
+        let origin = ContinuousClock().now
+
+        // Statement 1: completed Japanese full stop + 1s silence (< 2s maxMergeGap).
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .zero..<.seconds(1),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(1))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestFinal(
+                TranscriptSegment(text: "ありがとうございます。", range: .zero..<.seconds(1)),
+                at: origin.advanced(by: .milliseconds(1050))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(1)..<.seconds(2),
+                isSpeechActive: false,
+                at: origin.advanced(by: .seconds(2))
+            )
+        )
+
+        // Statement 2: another completed statement + 1s silence.
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(2)..<.seconds(3),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(3))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestFinal(
+                TranscriptSegment(text: "承知しました。", range: .seconds(2)..<.seconds(3)),
+                at: origin.advanced(by: .milliseconds(3050))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(3)..<.seconds(4),
+                isSpeechActive: false,
+                at: origin.advanced(by: .seconds(4))
+            )
+        )
+
+        // Statement 3: unpunctuated completed polite statement + 1s silence.
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(4)..<.seconds(5),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(5))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestFinal(
+                TranscriptSegment(text: "なるほどよく分かりました", range: .seconds(4)..<.seconds(5)),
+                at: origin.advanced(by: .milliseconds(5050))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(5)..<.seconds(6),
+                isSpeechActive: false,
+                at: origin.advanced(by: .seconds(6))
+            )
+        )
+
+        // Actual interview question starts at 6s.
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(6)..<.seconds(8),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(8))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestFinal(
+                TranscriptSegment(text: "強みは何ですか？", range: .seconds(6)..<.seconds(8)),
+                at: origin.advanced(by: .milliseconds(8050))
+            )
+        )
+        let detectedAt = origin.advanced(by: .milliseconds(8500))
+        let detected = detector.ingestAudioActivity(
+            range: .seconds(8)..<.milliseconds(8500),
+            isSpeechActive: false,
+            at: detectedAt
+        )
+
+        XCTAssertEqual(
+            detected,
+            DetectedQuestion(
+                segment: TranscriptSegment(text: "強みは何ですか？", range: .seconds(6)..<.seconds(8)),
+                speechEnd: origin.advanced(by: .seconds(8)),
+                detectedEnd: detectedAt
+            )
+        )
+    }
+
+    func testDelayedFinalForQuestionAAfterSpeechBBeginsEmitsBothDistinctQuestionsCleanly() {
+        var detector = QuestionDetector()
+        let origin = ContinuousClock().now
+
+        // Audio timeline: Question A [0, 2s), qualifying 700ms silence [2s, 2.7s), Speech B [2.7s, 4.5s).
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .zero..<.seconds(2),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(2))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(2)..<.milliseconds(2700),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(2700))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .milliseconds(2700)..<.milliseconds(4500),
+                isSpeechActive: true,
+                at: origin.advanced(by: .milliseconds(4500))
+            )
+        )
+
+        // Delayed final for Question A arrives AFTER Speech B has already begun!
+        let questionA = TranscriptSegment(text: "強みは何ですか？", range: .zero..<.seconds(2))
+        let detectedAtA = origin.advanced(by: .milliseconds(4600))
+        let detectedA = detector.ingestFinal(questionA, at: detectedAtA)
+        XCTAssertEqual(
+            detectedA,
+            DetectedQuestion(
+                segment: questionA,
+                speechEnd: origin.advanced(by: .seconds(2)),
+                detectedEnd: detectedAtA
+            )
+        )
+
+        // Speech B final arrives and later gets its own 500ms silence -> emits exact Question B only.
+        let questionB = TranscriptSegment(text: "志望動機をお聞かせください。", range: .milliseconds(2700)..<.milliseconds(4500))
+        XCTAssertNil(detector.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4700))))
+        let detectedAtB = origin.advanced(by: .seconds(5))
+        let detectedB = detector.ingestAudioActivity(
+            range: .milliseconds(4500)..<.seconds(5),
+            isSpeechActive: false,
+            at: detectedAtB
+        )
+        XCTAssertEqual(
+            detectedB,
+            DetectedQuestion(
+                segment: questionB,
+                speechEnd: origin.advanced(by: .milliseconds(4500)),
+                detectedEnd: detectedAtB
+            )
+        )
+    }
+
+    func testUnfinishedUtteranceChainRespectsMaxUtteranceDurationBound() {
+        var detector = QuestionDetector(
+            configuration: QuestionDetector.Configuration(
+                silenceThreshold: .milliseconds(500),
+                maxMergeGap: .seconds(2),
+                maxUtteranceDuration: .seconds(4)
+            )
+        )
+        let origin = ContinuousClock().now
+
+        // Unfinished fragment [0, 3s) followed by question [3.5s, 5.5s): combined span 5.5s > 4s maxUtteranceDuration.
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .zero..<.seconds(3),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(3))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestFinal(
+                TranscriptSegment(text: "えーと前の話題について、", range: .zero..<.seconds(3)),
+                at: origin.advanced(by: .milliseconds(3100))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .seconds(3)..<.milliseconds(3500),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(3500))
+            )
+        )
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .milliseconds(3500)..<.milliseconds(5500),
+                isSpeechActive: true,
+                at: origin.advanced(by: .milliseconds(5500))
+            )
+        )
+        let question = TranscriptSegment(
+            text: "どんな工夫をしましたか？",
+            range: .milliseconds(3500)..<.milliseconds(5500)
+        )
+        XCTAssertNil(detector.ingestFinal(question, at: origin.advanced(by: .milliseconds(5600))))
+        let detected = detector.ingestAudioActivity(
+            range: .milliseconds(5500)..<.seconds(6),
+            isSpeechActive: false,
+            at: origin.advanced(by: .seconds(6))
+        )
+        XCTAssertEqual(detected?.segment, question)
+    }
+
+    func testDelayedActivitySeparatesSignalObservationTimeFromDetectionInstant() {
+        var detector = QuestionDetector()
+        let origin = ContinuousClock().now
+
+        let speechObservedAt = origin.advanced(by: .seconds(2))
+        XCTAssertNil(
+            detector.ingestAudioActivity(
+                range: .zero..<.seconds(2),
+                isSpeechActive: true,
+                observedAt: speechObservedAt,
+                detectedAt: speechObservedAt
+            )
+        )
+
+        let question = TranscriptSegment(text: "強みを教えてください。", range: .zero..<.seconds(2))
+        XCTAssertNil(detector.ingestFinal(question, at: origin.advanced(by: .milliseconds(2100))))
+
+        // Qualifying silent buffer captured at 2.5s but queued for 800ms before detector ingests it at 3.3s.
+        let silentObservedAt = origin.advanced(by: .milliseconds(2500))
+        let detectedAt = origin.advanced(by: .milliseconds(3300))
+        let detected = detector.ingestAudioActivity(
+            range: .seconds(2)..<.milliseconds(2500),
+            isSpeechActive: false,
+            observedAt: silentObservedAt,
+            detectedAt: detectedAt
+        )
+
+        XCTAssertEqual(
+            detected,
+            DetectedQuestion(
+                segment: question,
+                speechEnd: speechObservedAt,
+                detectedEnd: detectedAt
+            )
+        )
     }
 }

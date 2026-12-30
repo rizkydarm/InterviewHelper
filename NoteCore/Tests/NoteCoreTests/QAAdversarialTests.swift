@@ -133,17 +133,10 @@ final class QAAdversarialTests: XCTestCase {
         XCTAssertTrue(reducer.state.isTerminal)
     }
 
-    func testTurnReducerAcceptsMissingStopReasonWhenResultIsObject() {
+    func testTurnReducerRejectsMissingAndNullStopReason() {
         let gen = ACPGenerationToken(command: 1, incarnation: 1, turn: 1)
         let allowed = Set([NoteID(rawValue: "n001")!])
-        var reducer = ACPTurnReducer(
-            generation: gen,
-            sessionID: "sess-a",
-            rpcID: .int(1),
-            allowedIDs: allowed
-        )
-
-        let chunk: ACPFrame = .notification(
+        let validChunk: ACPFrame = .notification(
             method: "session/update",
             params: .object([
                 "sessionId": .string("sess-a"),
@@ -156,16 +149,29 @@ final class QAAdversarialTests: XCTestCase {
                 ]),
             ])
         )
-        _ = reducer.receive(chunk, generation: gen)
 
-        // Documents current behavior: missing stopReason is treated as end_turn (ACPTurn.swift:245).
-        let terminal: ACPFrame = .response(id: .int(1), result: .object([:]))
-        let step = reducer.receive(terminal, generation: gen)
-        if case .completed(let selection) = step.outcome {
-            XCTAssertEqual(selection.matchedID, NoteID(rawValue: "n001"))
-        } else {
-            XCTFail("Expected .completed when stopReason omitted, got \(step.outcome)")
-        }
+        var missingReducer = ACPTurnReducer(
+            generation: gen,
+            sessionID: "sess-a",
+            rpcID: .int(1),
+            allowedIDs: allowed
+        )
+        _ = missingReducer.receive(validChunk, generation: gen)
+        let missingStep = missingReducer.receive(.response(id: .int(1), result: .object([:])), generation: gen)
+        XCTAssertEqual(missingStep.outcome, .failed(.invalidTerminalResult))
+
+        var nullReducer = ACPTurnReducer(
+            generation: gen,
+            sessionID: "sess-a",
+            rpcID: .int(2),
+            allowedIDs: allowed
+        )
+        _ = nullReducer.receive(validChunk, generation: gen)
+        let nullStep = nullReducer.receive(
+            .response(id: .int(2), result: .object(["stopReason": .null])),
+            generation: gen
+        )
+        XCTAssertEqual(nullStep.outcome, .failed(.invalidTerminalResult))
     }
 
     // MARK: - MatchResponseParser Strictness
@@ -346,7 +352,7 @@ final class QAAdversarialTests: XCTestCase {
     }
 
     @available(macOS 13.0, *)
-    func testQuestionDetectorSuppressesDifferentTextContainedInEmittedRange() {
+    func testQuestionDetectorAllowsDifferentTextContainedInEmittedRange() {
         var detector = QuestionDetector()
         let t0 = ContinuousClock().now
         let first = TranscriptSegment(text: "強みは何ですか？", range: .seconds(0)..<.seconds(4))
@@ -354,12 +360,12 @@ final class QAAdversarialTests: XCTestCase {
         let emitted1 = detector.ingestAudioActivity(range: .seconds(4)..<.seconds(5), isSpeechActive: false, at: t0.advanced(by: .seconds(5)))
         XCTAssertNotNil(emitted1)
 
-        // Documents current behavior (QuestionDetector.swift:448): any range wholly inside an emitted range
-        // is suppressed regardless of differing normalized text.
+        // Duplicate-drop requires normalized text equality: different normalized text in a contained range is accepted.
         let differentContained = TranscriptSegment(text: "別の質問ですか？", range: .seconds(1)..<.seconds(3))
         let outcome = detector.ingestFinalOutcome(differentContained, at: t0.advanced(by: .seconds(5)))
-        XCTAssertNil(outcome.acceptedSegment)
-        XCTAssertNil(outcome.detectedQuestion)
+        XCTAssertEqual(outcome.acceptedSegment, differentContained)
+        XCTAssertNotNil(outcome.detectedQuestion)
+        XCTAssertEqual(outcome.detectedQuestion?.segment, differentContained)
     }
 
     // MARK: - Parser Reload & NoteID Edge Cases

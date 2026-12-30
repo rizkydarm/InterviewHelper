@@ -355,16 +355,51 @@ final class MatchCoordinatorTests: XCTestCase {
         private(set) var currentCallCount = 0
         private(set) var importedURLs: [URL] = []
 
-        init(initialSnapshot: NoteSnapshot) {
+        private var suspendCurrent: Bool
+        private var currentEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var currentReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var hasEnteredCurrent = false
+
+        init(initialSnapshot: NoteSnapshot, suspendCurrent: Bool = false) {
             self.currentResult = .success(initialSnapshot)
+            self.suspendCurrent = suspendCurrent
         }
 
         func enqueueImport(_ result: Result<NoteSnapshot, Error>) {
             importQueue.append(result)
         }
 
-        func current() throws -> NoteSnapshot {
+        func waitUntilCurrentEntered() async {
+            if hasEnteredCurrent {
+                return
+            }
+            await withCheckedContinuation { cont in
+                currentEnteredWaiters.append(cont)
+            }
+        }
+
+        func releaseCurrent() {
+            suspendCurrent = false
+            let waiters = currentReleaseWaiters
+            currentReleaseWaiters.removeAll()
+            for cont in waiters {
+                cont.resume()
+            }
+        }
+
+        func current() async throws -> NoteSnapshot {
             currentCallCount += 1
+            hasEnteredCurrent = true
+            let entered = currentEnteredWaiters
+            currentEnteredWaiters.removeAll()
+            for cont in entered {
+                cont.resume()
+            }
+            if suspendCurrent {
+                await withCheckedContinuation { cont in
+                    currentReleaseWaiters.append(cont)
+                }
+            }
             return try currentResult.get()
         }
 
@@ -377,6 +412,144 @@ final class MatchCoordinatorTests: XCTestCase {
             let snapshot = try next.get()
             currentResult = .success(snapshot)
             return snapshot
+        }
+    }
+
+    private final class ControllableWorkExecutor: LiveMatchWorkExecutor, @unchecked Sendable {
+        private let inner = ConcurrentLiveMatchWorker()
+        private let lock = NSLock()
+
+        private var holdLocalRank = false
+        private var localRankEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var localRankReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var localRankEnteredCount = 0
+
+        private var holdFirstSearch = false
+        private var searchEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var searchReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var searchHeldOnce = false
+        private var executedSearchQueries: [String] = []
+        private var skippedSearchQueries: [String] = []
+
+        func setHoldLocalRank(_ hold: Bool) {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                holdLocalRank = hold
+                guard !hold else { return [] }
+                let list = localRankReleaseWaiters
+                localRankReleaseWaiters.removeAll()
+                return list
+            }
+            for cont in waiters { cont.resume() }
+        }
+
+        func waitUntilLocalRankEntered(count: Int = 1) async {
+            await withCheckedContinuation { cont in
+                let ready: Bool = lock.withLock {
+                    if localRankEnteredCount >= count { return true }
+                    localRankEnteredWaiters.append(cont)
+                    return false
+                }
+                if ready { cont.resume() }
+            }
+        }
+
+        func setHoldFirstSearch(_ hold: Bool) {
+            lock.withLock {
+                holdFirstSearch = hold
+                searchHeldOnce = false
+            }
+        }
+
+        func waitUntilSearchEntered() async {
+            await withCheckedContinuation { cont in
+                let ready: Bool = lock.withLock {
+                    if searchHeldOnce { return true }
+                    searchEnteredWaiters.append(cont)
+                    return false
+                }
+                if ready { cont.resume() }
+            }
+        }
+
+        func releaseHeldSearch() {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                holdFirstSearch = false
+                let list = searchReleaseWaiters
+                searchReleaseWaiters.removeAll()
+                return list
+            }
+            for cont in waiters { cont.resume() }
+        }
+
+        var searchExecutionLog: (executed: [String], skipped: [String]) {
+            lock.withLock { (executedSearchQueries, skippedSearchQueries) }
+        }
+
+        func prepareRequest(transcript: String, notes: [Note]) async -> MatchRequest? {
+            await inner.prepareRequest(transcript: transcript, notes: notes)
+        }
+
+        func rankLocal(query: String, in notes: [Note], limit: Int) async -> [RankedNote] {
+            let (shouldHold, enteredWaiters) = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Never>]) in
+                localRankEnteredCount += 1
+                let list = localRankEnteredWaiters
+                localRankEnteredWaiters.removeAll()
+                return (holdLocalRank, list)
+            }
+            for cont in enteredWaiters { cont.resume() }
+
+            if shouldHold {
+                await withCheckedContinuation { cont in
+                    let stillHeld: Bool = lock.withLock {
+                        guard holdLocalRank else { return false }
+                        localRankReleaseWaiters.append(cont)
+                        return true
+                    }
+                    if !stillHeld { cont.resume() }
+                }
+            }
+            return await inner.rankLocal(query: query, in: notes, limit: limit)
+        }
+
+        func rankSearchCandidates(
+            query: String,
+            in notes: [Note],
+            version: UInt64,
+            isCurrent: @escaping @Sendable (UInt64) -> Bool
+        ) async -> [Candidate]? {
+            let (shouldHold, enteredWaiters) = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Never>]) in
+                if holdFirstSearch && !searchHeldOnce {
+                    searchHeldOnce = true
+                    let list = searchEnteredWaiters
+                    searchEnteredWaiters.removeAll()
+                    return (true, list)
+                }
+                return (false, [])
+            }
+            for cont in enteredWaiters { cont.resume() }
+
+            if shouldHold {
+                await withCheckedContinuation { cont in
+                    let stillHeld: Bool = lock.withLock {
+                        guard holdFirstSearch else { return false }
+                        searchReleaseWaiters.append(cont)
+                        return true
+                    }
+                    if !stillHeld { cont.resume() }
+                }
+            }
+
+            if Task.isCancelled || !isCurrent(version) {
+                lock.withLock { skippedSearchQueries.append(query) }
+                return nil
+            }
+            lock.withLock { executedSearchQueries.append(query) }
+            return await inner.rankSearchCandidates(
+                query: query,
+                in: notes,
+                version: version,
+                isCurrent: isCurrent
+            )
         }
     }
 
@@ -503,6 +676,8 @@ final class MatchCoordinatorTests: XCTestCase {
     @MainActor
     private func waitUntil(
         timeoutIterations: Int = 200,
+        file: StaticString = #filePath,
+        line: UInt = #line,
         condition: @MainActor () async -> Bool
     ) async {
         for _ in 0..<timeoutIterations {
@@ -512,13 +687,16 @@ final class MatchCoordinatorTests: XCTestCase {
             await Task.yield()
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
+        XCTFail("waitUntil timed out before condition became true", file: file, line: line)
     }
 
     @MainActor
     private func makeHarness(
         initialSnapshot: NoteSnapshot? = nil,
+        suspendInitialLoad: Bool = false,
         settings initialSettings: AppSettings = AppSettings(isTranscriptVisible: true, textSize: .small, cliPath: nil),
-        clockStart: ContinuousClock.Instant = ContinuousClock().now
+        clockStart: ContinuousClock.Instant = ContinuousClock().now,
+        workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker()
     ) -> (
         coordinator: MatchCoordinator,
         transport: FakeACPTransport,
@@ -534,7 +712,7 @@ final class MatchCoordinatorTests: XCTestCase {
         let transport = FakeACPTransport(orderLog: log)
         let audio = FakeAudioService(orderLog: log)
         let snap = initialSnapshot ?? makeSnapshot(revision: 1, markdown: Self.revision1Markdown)
-        let store = FakeNoteStore(initialSnapshot: snap)
+        let store = FakeNoteStore(initialSnapshot: snap, suspendCurrent: suspendInitialLoad)
         let settings = FakeSettingsStore(initial: initialSettings)
         let picker = FakeImportPicker()
         let surface = FakeOverlaySurface()
@@ -546,7 +724,8 @@ final class MatchCoordinatorTests: XCTestCase {
             settings: settings,
             picker: picker,
             surface: surface,
-            clock: clock
+            clock: clock,
+            workExecutor: workExecutor
         )
         return (coordinator, transport, audio, store, settings, picker, surface, clock, log)
     }
@@ -875,7 +1054,9 @@ final class MatchCoordinatorTests: XCTestCase {
         h.clock.set(t1)
         await h.audio.emit(.questionEnd(makeDetectedQuestion(text: "砂嵐の日の対応は？", at: t1)), generation: 1)
         await waitUntil {
-            await h.transport.pendingMatchCount() == 2 && (await h.transport.wasMatchCancelled(at: 0))
+            let count = await h.transport.pendingMatchCount()
+            let cancelled = await h.transport.wasMatchCancelled(at: 0)
+            return count == 2 && cancelled
         }
 
         // Open search while Q2 is matching -> phase becomes .manual; slot/answer commands ignored while focused.
@@ -1082,5 +1263,291 @@ final class MatchCoordinatorTests: XCTestCase {
         await h.coordinator.shutdown()
         XCTAssertEqual(h.surface.unbindCount, 1)
         XCTAssertEqual(h.coordinator.phase, .idle)
+    }
+
+    // MARK: - M6, M8 & M10 Regression Tests
+
+    @MainActor
+    func testM6DelayedActivityPreservesFullBudgetAndDelayedDeliveryConsumesBudget() async throws {
+        let origin = ContinuousClock().now
+        let h = makeHarness(clockStart: origin)
+        h.coordinator.launch()
+        await waitUntil { await h.store.currentCallCount == 1 }
+
+        h.coordinator.send(.start)
+        await waitUntil { await h.audio.startGenerations == [1] }
+
+        // Establish a manual barrier at origin + 2.8s.
+        h.clock.set(origin.advanced(by: .milliseconds(2800)))
+        h.coordinator.send(.shortcut(.openSearch))
+        h.coordinator.send(.queryChanged("水分センサー"))
+        await waitUntil { h.surface.latestState?.search?.results.first?.id == NoteID(rawValue: "n002") }
+        let searchVer = try XCTUnwrap(h.surface.latestState?.search?.version)
+        h.coordinator.send(.chooseResult(version: searchVer, id: try XCTUnwrap(NoteID(rawValue: "n002"))))
+        XCTAssertEqual(h.surface.latestState?.content.display?.id, NoteID(rawValue: "n002"))
+
+        // 1. Delayed activity: silent buffer observed at 2.5s but queued 800ms -> detectedEnd stamped at 3.3s.
+        // Must clear the 2.8s barrier AND keep its full 3.000s budget (deadline = 6.3s)!
+        let detectedAt1 = origin.advanced(by: .milliseconds(3300))
+        h.clock.set(detectedAt1)
+        let delayedActivityQuestion = DetectedQuestion(
+            segment: TranscriptSegment(text: "月面図書館ではどんな工夫をしましたか？", range: .zero..<.seconds(2)),
+            speechEnd: origin.advanced(by: .seconds(2)),
+            detectedEnd: detectedAt1
+        )
+        await h.audio.emit(.questionEnd(delayedActivityQuestion), generation: 1)
+        await waitUntil {
+            let count = await h.transport.pendingMatchCount()
+            return count == 1 && h.clock.activeSleeperCount == 1
+        }
+
+        // Valid ACP arrives at 6.299s (within 3.000s of 3.3s, well past 2.5s + 3.0s) and wins!
+        h.clock.set(origin.advanced(by: .milliseconds(6299)))
+        let sel1 = try makeSelection(matched: "n001", alternatives: ["n004"], confidence: 0.91)
+        await h.transport.resolveMatch(at: 0, with: sel1)
+        await waitUntil { h.coordinator.phase == .listening }
+        XCTAssertEqual(h.surface.latestState?.content.display?.id, NoteID(rawValue: "n001"))
+        XCTAssertEqual(h.surface.latestState?.content.display?.source, .agy)
+
+        // 2. Delayed delivery AFTER detection MUST still consume the 3.000s budget.
+        let detectedAt2 = origin.advanced(by: .seconds(10))
+        let deliveredAt2 = origin.advanced(by: .milliseconds(10_800)) // 800ms delivery delay
+        h.clock.set(deliveredAt2)
+        let delayedDeliveryQuestion = DetectedQuestion(
+            segment: TranscriptSegment(text: "防塵カバーについて教えてください。", range: .seconds(8)..<.seconds(10)),
+            speechEnd: origin.advanced(by: .milliseconds(9500)),
+            detectedEnd: detectedAt2
+        )
+        await h.audio.emit(.questionEnd(delayedDeliveryQuestion), generation: 1)
+        await waitUntil {
+            let count = await h.transport.pendingMatchCount()
+            return count == 2 && h.clock.activeSleeperCount == 1
+        }
+
+        // Deadline is detectedAt2 + 3.0s = 13.0s (NOT deliveredAt2 + 3.0s = 13.8s).
+        h.clock.set(origin.advanced(by: .seconds(13)))
+        h.clock.wakeDueSleepers()
+        await waitUntil {
+            if case .fallback = h.coordinator.phase {
+                return h.surface.latestState?.content.display?.source == .local
+            }
+            return false
+        }
+        XCTAssertEqual(h.surface.latestState?.content.display?.id, NoteID(rawValue: "n004"))
+        XCTAssertEqual(h.coordinator.lastTimingRecord?.deadline, detectedAt2.advanced(by: .seconds(3)))
+
+        // 3. Delivery delayed >= 3.0s after detection never sends ACP and falls back locally immediately.
+        let detectedAt3 = origin.advanced(by: .seconds(20))
+        h.clock.set(origin.advanced(by: .seconds(23)))
+        await h.audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "砂嵐の日の対策は？", at: detectedAt3)),
+            generation: 1
+        )
+        await waitUntil {
+            if case .fallback(let tok) = h.coordinator.phase {
+                return tok.question == 3 && h.surface.latestState?.content.display?.source == .local
+            }
+            return false
+        }
+        let requestCountAfterExpiredDelivery = await h.transport.receivedRequests.count
+        XCTAssertEqual(requestCountAfterExpiredDelivery, 2)
+
+        await h.coordinator.shutdown()
+    }
+
+    @MainActor
+    func testM8HeldLocalRankingDoesNotBlockACPAndCachedFallbackAndLateRankingAndObsoleteSearchSkip() async throws {
+        let origin = ContinuousClock().now
+        let executor = ControllableWorkExecutor()
+        let h = makeHarness(clockStart: origin, workExecutor: executor)
+        h.coordinator.launch()
+        await waitUntil { await h.store.currentCallCount == 1 }
+
+        h.coordinator.send(.start)
+        await waitUntil { await h.audio.startGenerations == [1] }
+
+        // 1. Hold local ranking: ready ACP transport MUST receive the request BEFORE local ranking is released.
+        executor.setHoldLocalRank(true)
+        await h.audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "月面図書館ではどんな工夫をしましたか？", at: origin)),
+            generation: 1
+        )
+        await executor.waitUntilLocalRankEntered(count: 1)
+        await waitUntil { await h.transport.pendingMatchCount() == 1 }
+
+        // ACP wins cleanly while local ranking is still blocked!
+        h.clock.advance(by: .milliseconds(500))
+        let sel1 = try makeSelection(matched: "n001", alternatives: ["n004"], confidence: 0.92)
+        await h.transport.resolveMatch(at: 0, with: sel1)
+        await waitUntil { h.coordinator.phase == .listening }
+        XCTAssertEqual(h.surface.latestState?.content.display?.id, NoteID(rawValue: "n001"))
+        XCTAssertEqual(h.surface.latestState?.content.display?.source, .agy)
+        executor.setHoldLocalRank(false)
+
+        // 2. Hold ACP instead (local ranking finishes immediately): verify immediate cached fallback at deadline D.
+        let t2 = origin.advanced(by: .seconds(5))
+        h.clock.set(t2)
+        await h.audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "砂嵐の日に防塵カバーで機材をどう守りましたか？", at: t2)),
+            generation: 1
+        )
+        await waitUntil {
+            let count = await h.transport.pendingMatchCount()
+            return count == 2 && h.clock.activeSleeperCount == 1
+        }
+        // Give local ranking time to populate cache before D.
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        h.clock.set(t2.advanced(by: .seconds(3)))
+        h.clock.wakeDueSleepers()
+        await waitUntil {
+            if case .fallback(let tok) = h.coordinator.phase {
+                return tok.question == 2 && h.surface.latestState?.content.display?.source == .local
+            }
+            return false
+        }
+        XCTAssertEqual(h.surface.latestState?.content.display?.id, NoteID(rawValue: "n004"))
+        XCTAssertEqual(h.coordinator.lastTimingRecord?.publicationDelayedAfterDecision, false)
+
+        // 3. Hold BOTH local ranking and ACP until D: local decision latches irrevocably at D,
+        // late ACP is discarded, and local publishes when ranking finishes late.
+        let t3 = origin.advanced(by: .seconds(15))
+        h.clock.set(t3)
+        executor.setHoldLocalRank(true)
+        await h.audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "砂嵐の日の予備電源について教えてください。", at: t3)),
+            generation: 1
+        )
+        await executor.waitUntilLocalRankEntered(count: 3)
+        await waitUntil {
+            let count = await h.transport.pendingMatchCount()
+            return count == 3 && h.clock.activeSleeperCount == 1
+        }
+
+        h.clock.set(t3.advanced(by: .seconds(3)))
+        h.clock.wakeDueSleepers()
+        await waitUntil {
+            if case .fallback(let tok) = h.coordinator.phase {
+                return tok.question == 3
+            }
+            return false
+        }
+
+        // Late ACP after D cannot win.
+        let lateSel = try makeSelection(matched: "n001", alternatives: [], confidence: 0.99)
+        await h.transport.resolveMatch(at: 2, with: lateSel)
+        await Task.yield()
+
+        // Release late local ranking -> publishes local fallback with delayed flag.
+        executor.setHoldLocalRank(false)
+        await waitUntil {
+            h.surface.latestState?.content.display?.id == NoteID(rawValue: "n004")
+                && h.coordinator.lastTimingRecord?.token.question == 3
+        }
+        XCTAssertEqual(h.surface.latestState?.content.display?.source, .local)
+        XCTAssertEqual(h.coordinator.lastTimingRecord?.publicationDelayedAfterDecision, true)
+
+        // 4. Obsolete queued searches are skipped when newer queries arrive.
+        executor.setHoldFirstSearch(true)
+        h.coordinator.send(.shortcut(.openSearch))
+        h.coordinator.send(.queryChanged("返却箱"))
+        await executor.waitUntilSearchEntered()
+        h.coordinator.send(.queryChanged("仕分け表"))
+        h.coordinator.send(.queryChanged("水分センサー"))
+        executor.releaseHeldSearch()
+
+        await waitUntil {
+            h.surface.latestState?.search?.query == "水分センサー"
+                && h.surface.latestState?.search?.results.first?.id == NoteID(rawValue: "n002")
+        }
+        let log = executor.searchExecutionLog
+        XCTAssertFalse(log.executed.contains("仕分け表"), "Obsolete intermediate search must be skipped")
+
+        await h.coordinator.shutdown()
+    }
+
+    @MainActor
+    func testM10SuspendedStoreGatesLiveIntakeSerializesDoubleImportRejectionAndQuit() async throws {
+        let origin = ContinuousClock().now
+        let h = makeHarness(suspendInitialLoad: true, clockStart: origin)
+        h.coordinator.launch()
+        await h.store.waitUntilCurrentEntered()
+
+        // Start Interview Mode immediately while store.current() is still suspended.
+        h.coordinator.send(.start)
+        await waitUntil { await h.audio.startGenerations == [1] }
+
+        // A live question arriving before initial load settles must be gated (no stuck rev-0 token).
+        await h.audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "月面図書館ではどんな工夫をしましたか？", at: origin)),
+            generation: 1
+        )
+        await Task.yield()
+        XCTAssertEqual(h.coordinator.phase, .listening)
+        let requestsBeforeLoad = await h.transport.receivedRequests
+        XCTAssertTrue(requestsBeforeLoad.isEmpty)
+
+        // Trigger TWO import actions while store.current() is suspended:
+        // Import 1 passes picker and suspends waiting for initial load; Import 2 MUST be rejected at admission!
+        let url1 = URL(fileURLWithPath: "/tmp/fictional-import-1.md")
+        let url2 = URL(fileURLWithPath: "/tmp/fictional-import-2.md")
+        h.picker.markdownURLs = [url1, url2]
+        let rejectedDiagnostic = StoredDiagnostic(
+            severity: .error,
+            code: .noNotes,
+            line: 1,
+            sectionLine: nil,
+            message: "No usable notes."
+        )
+        await h.store.enqueueImport(.failure(NoteStoreError.rejected([rejectedDiagnostic])))
+
+        h.coordinator.send(.importNotes)
+        await waitUntil { h.picker.chooseMarkdownCount == 1 }
+        // Give import 1 a turn to exit picker and suspend on initialLoadTask.
+        await Task.yield()
+
+        // Second import action while import 1 is awaiting initial load must NOT open picker or overwrite importTask.
+        h.coordinator.send(.importNotes)
+        await Task.yield()
+        XCTAssertEqual(h.picker.chooseMarkdownCount, 1)
+
+        // Release initial store load -> rev 1 installs first, then import 1 runs and surfaces rejection while preserving rev 1.
+        await h.store.releaseCurrent()
+        await waitUntil {
+            h.surface.latestState?.importMessages.first?.contains("Import rejected") == true
+        }
+        let importedURLs = await h.store.importedURLs
+        XCTAssertEqual(importedURLs, [url1])
+
+        // After initial load settled, live questions are accepted on revision 1!
+        let t1 = origin.advanced(by: .seconds(2))
+        h.clock.set(t1)
+        await h.audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "月面図書館ではどんな工夫をしましたか？", at: t1)),
+            generation: 1
+        )
+        await waitUntil { await h.transport.pendingMatchCount() == 1 }
+        guard case .matching(let token) = h.coordinator.phase else {
+            return XCTFail("Expected .matching on revision 1, got \(h.coordinator.phase)")
+        }
+        XCTAssertEqual(token.revision, 1)
+        await h.coordinator.shutdown()
+
+        // Quit while initial load and an admitted import are suspended: completes cleanly with no post-shutdown import.
+        let h2 = makeHarness(suspendInitialLoad: true, clockStart: origin)
+        h2.coordinator.launch()
+        await h2.store.waitUntilCurrentEntered()
+        h2.picker.markdownURLs = [url1]
+        h2.coordinator.send(.importNotes)
+        await waitUntil { h2.picker.chooseMarkdownCount == 1 }
+        await Task.yield()
+
+        await h2.coordinator.shutdown()
+        await h2.store.releaseCurrent()
+        await Task.yield()
+
+        let postQuitImports = await h2.store.importedURLs
+        XCTAssertTrue(postQuitImports.isEmpty, "Import awaiting initial load must not execute after quit")
+        XCTAssertEqual(h2.surface.unbindCount, 1)
     }
 }

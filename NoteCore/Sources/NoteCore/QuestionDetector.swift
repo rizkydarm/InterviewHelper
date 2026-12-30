@@ -33,15 +33,18 @@ public struct QuestionDetector: Sendable {
     public struct Configuration: Sendable, Equatable {
         public let silenceThreshold: Duration
         public let maxMergeGap: Duration
+        public let maxUtteranceDuration: Duration
         public let maxDedupeHistory: Int
 
         public init(
             silenceThreshold: Duration = .milliseconds(500),
             maxMergeGap: Duration = .seconds(2),
+            maxUtteranceDuration: Duration = .seconds(10),
             maxDedupeHistory: Int = 16
         ) {
             self.silenceThreshold = silenceThreshold > .zero ? silenceThreshold : .zero
             self.maxMergeGap = maxMergeGap > .zero ? maxMergeGap : .zero
+            self.maxUtteranceDuration = maxUtteranceDuration > .zero ? maxUtteranceDuration : .zero
             self.maxDedupeHistory = max(1, maxDedupeHistory)
         }
     }
@@ -89,6 +92,22 @@ public struct QuestionDetector: Sendable {
         let fingerprint: TextFingerprint
     }
 
+    private struct EmittedRecord: Sendable, Equatable {
+        let full: RangeFingerprint
+        let parts: [RangeFingerprint]
+    }
+
+    private struct ActivityInterval: Sendable, Equatable {
+        var range: Range<Duration>
+        var isSpeechActive: Bool
+        var observedAt: ContinuousClock.Instant
+    }
+
+    private struct SilenceQualification {
+        let speechEndAudio: Duration
+        let speechEndInstant: ContinuousClock.Instant
+    }
+
     private struct PendingUtterance: Sendable {
         var text: String
         var range: Range<Duration>
@@ -96,14 +115,15 @@ public struct QuestionDetector: Sendable {
         var parts: [RangeFingerprint]
     }
 
+    private static let maxActivityTimelineEntries = 512
+    private static let activityRetentionWindow: Duration = .seconds(60)
+
     public let configuration: Configuration
 
     private var pending: PendingUtterance?
     private var latestAudioTime: Duration?
-    private var latestAudioInstant: ContinuousClock.Instant?
-    private var lastSpeechActivityAudioTime: Duration?
-    private var lastSpeechActivityInstant: ContinuousClock.Instant?
-    private var emittedHistory: [RangeFingerprint] = []
+    private var activityTimeline: [ActivityInterval] = []
+    private var emittedHistory: [EmittedRecord] = []
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -112,9 +132,7 @@ public struct QuestionDetector: Sendable {
     public mutating func reset() {
         pending = nil
         latestAudioTime = nil
-        latestAudioInstant = nil
-        lastSpeechActivityAudioTime = nil
-        lastSpeechActivityInstant = nil
+        activityTimeline.removeAll(keepingCapacity: false)
         emittedHistory.removeAll(keepingCapacity: false)
     }
 
@@ -130,39 +148,50 @@ public struct QuestionDetector: Sendable {
     }
 
     /// Record audio signal activity for a processed audio slice on this stream's audio timeline.
-    /// Silence is measured strictly from audio signal progression, never from callback gaps.
+    /// Signal observation time (`observedAt`) is kept strictly separate from the detection instant
+    /// (`detectedAt`) so buffered/delayed activity never consumes the downstream match budget.
+    public mutating func ingestAudioActivity(
+        range: Range<Duration>,
+        isSpeechActive: Bool,
+        observedAt: ContinuousClock.Instant,
+        detectedAt: ContinuousClock.Instant
+    ) -> DetectedQuestion? {
+        guard range.lowerBound >= .zero, range.upperBound > range.lowerBound else {
+            return nil
+        }
+
+        recordActivityInterval(
+            ActivityInterval(
+                range: range,
+                isSpeechActive: isSpeechActive,
+                observedAt: observedAt
+            )
+        )
+
+        if let existingLatest = latestAudioTime {
+            if range.upperBound > existingLatest {
+                latestAudioTime = range.upperBound
+            }
+        } else {
+            latestAudioTime = range.upperBound
+        }
+
+        pruneActivityTimeline()
+        return evaluatePending(at: detectedAt)
+    }
+
+    /// Convenience overload when signal observation time and detection time are identical.
     public mutating func ingestAudioActivity(
         range: Range<Duration>,
         isSpeechActive: Bool,
         at now: ContinuousClock.Instant
     ) -> DetectedQuestion? {
-        guard range.lowerBound >= .zero else {
-            return nil
-        }
-
-        if let existingLatest = latestAudioTime {
-            if range.upperBound >= existingLatest {
-                latestAudioTime = range.upperBound
-                latestAudioInstant = now
-            }
-        } else {
-            latestAudioTime = range.upperBound
-            latestAudioInstant = now
-        }
-
-        if isSpeechActive {
-            if let existingSpeech = lastSpeechActivityAudioTime {
-                if range.upperBound >= existingSpeech {
-                    lastSpeechActivityAudioTime = range.upperBound
-                    lastSpeechActivityInstant = now
-                }
-            } else {
-                lastSpeechActivityAudioTime = range.upperBound
-                lastSpeechActivityInstant = now
-            }
-        }
-
-        return evaluatePending(at: now)
+        ingestAudioActivity(
+            range: range,
+            isSpeechActive: isSpeechActive,
+            observedAt: now,
+            detectedAt: now
+        )
     }
 
     /// Record a finalized transcript segment. Returns a `DetectedQuestion` if the utterance
@@ -217,7 +246,12 @@ public struct QuestionDetector: Sendable {
                 )
             } else if segment.range.lowerBound >= current.range.upperBound {
                 let gap = segment.range.lowerBound - current.range.upperBound
-                if gap <= configuration.maxMergeGap {
+                let combinedDuration = segment.range.upperBound - current.range.lowerBound
+                let canMerge = gap <= configuration.maxMergeGap
+                    && combinedDuration <= configuration.maxUtteranceDuration
+                    && !Self.isCompletedStatement(current.text)
+                    && !(Self.isQuestionEnding(current.text) && gap >= configuration.silenceThreshold)
+                if canMerge {
                     let mergedText = Self.joinSegments(current.text, segment.text)
                     let mergedRange = current.range.lowerBound..<segment.range.upperBound
                     let mergedNorm = Self.normalizeForDeduplication(mergedText)
@@ -234,6 +268,25 @@ public struct QuestionDetector: Sendable {
                         parts: [incomingRecord]
                     )
                 }
+            } else if segment.range.upperBound <= current.range.lowerBound {
+                // Delayed final for an earlier disjoint utterance arriving after a newer utterance began.
+                if Self.isQuestionEnding(segment.text),
+                   let silence = qualifyingSilence(after: segment.range, detectedEnd: now)
+                {
+                    let detected = DetectedQuestion(
+                        segment: segment,
+                        speechEnd: silence.speechEndInstant,
+                        detectedEnd: now
+                    )
+                    recordEmitted(
+                        EmittedRecord(
+                            full: incomingRecord,
+                            parts: [incomingRecord]
+                        )
+                    )
+                    return FinalIngestOutcome(acceptedSegment: segment, detectedQuestion: detected)
+                }
+                return FinalIngestOutcome(acceptedSegment: nil, detectedQuestion: nil)
             } else if segment.range.upperBound > current.range.upperBound {
                 // Partial overlap extending forward.
                 let overlap = current.range.upperBound - segment.range.lowerBound
@@ -332,6 +385,45 @@ public struct QuestionDetector: Sendable {
         return false
     }
 
+    /// Recognize completed non-question statements that should close once silence is observed
+    /// so unrelated speech never chains into a subsequent question.
+    public static func isCompletedStatement(_ text: String) -> Bool {
+        guard !isQuestionEnding(text) else {
+            return false
+        }
+        let nfkc = text.precomposedStringWithCompatibilityMapping
+        let trimmed = nfkc.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return false
+        }
+
+        let closingWrappers: Set<Character> = ["」", "』", ")", "]", "\"", "'", "”", "’"]
+        var core = trimmed
+        while let last = core.last, closingWrappers.contains(last) || last.isWhitespace {
+            core.removeLast()
+        }
+        guard !core.isEmpty else {
+            return false
+        }
+
+        // Trailing comma explicitly indicates an unfinished continuation clause.
+        if core.hasSuffix("、") || core.hasSuffix(",") {
+            return false
+        }
+
+        if core.hasSuffix("。") || core.hasSuffix(".") || core.hasSuffix("!") {
+            return true
+        }
+
+        for suffix in japaneseCompletedStatementSuffixes {
+            if core.hasSuffix(suffix) {
+                return true
+            }
+        }
+
+        return false
+    }
+
     /// Normalize transcript text for deduplication checks without mutating emitted original text.
     public static func normalizeForDeduplication(_ text: String) -> String {
         let nfkc = text.precomposedStringWithCompatibilityMapping.lowercased()
@@ -385,89 +477,224 @@ public struct QuestionDetector: Sendable {
         "ご紹介ください",
     ]
 
-    private mutating func evaluatePending(at now: ContinuousClock.Instant) -> DetectedQuestion? {
+    private static let japaneseCompletedStatementSuffixes: [String] = [
+        "ありがとうございます",
+        "ありがとうございました",
+        "承知しました",
+        "分かりました",
+        "わかりました",
+        "了解しました",
+        "なるほど",
+        "そうですね",
+        "そうです",
+        "ございました",
+        "ございます",
+        "ました",
+        "ますね",
+        "ます",
+        "でした",
+        "ですね",
+        "です",
+    ]
+
+    private mutating func recordActivityInterval(_ interval: ActivityInterval) {
+        if var last = activityTimeline.last {
+            if interval.range.lowerBound >= last.range.upperBound {
+                if last.isSpeechActive == interval.isSpeechActive
+                    && last.range.upperBound == interval.range.lowerBound
+                {
+                    last.range = last.range.lowerBound..<interval.range.upperBound
+                    last.observedAt = interval.observedAt
+                    activityTimeline[activityTimeline.count - 1] = last
+                } else {
+                    activityTimeline.append(interval)
+                }
+                return
+            }
+        }
+
+        // Out-of-order insertion fallback: keep timeline ordered by lowerBound.
+        let insertionIndex = activityTimeline.firstIndex { $0.range.lowerBound > interval.range.lowerBound }
+            ?? activityTimeline.endIndex
+        activityTimeline.insert(interval, at: insertionIndex)
+    }
+
+    private mutating func pruneActivityTimeline() {
+        guard let latest = latestAudioTime else {
+            return
+        }
+        if latest > Self.activityRetentionWindow {
+            let cutoff = latest - Self.activityRetentionWindow
+            while let first = activityTimeline.first, first.range.upperBound < cutoff {
+                activityTimeline.removeFirst()
+            }
+        }
+        if activityTimeline.count > Self.maxActivityTimelineEntries {
+            activityTimeline.removeFirst(activityTimeline.count - Self.maxActivityTimelineEntries)
+        }
+    }
+
+    private mutating func evaluatePending(at detectedAt: ContinuousClock.Instant) -> DetectedQuestion? {
         guard let current = pending else {
             return nil
         }
-        guard Self.isQuestionEnding(current.text) else {
-            return nil
+
+        if let silence = qualifyingSilence(after: current.range, detectedEnd: detectedAt) {
+            if Self.isQuestionEnding(current.text) {
+                let detected = DetectedQuestion(
+                    segment: TranscriptSegment(text: current.text, range: current.range),
+                    speechEnd: silence.speechEndInstant,
+                    detectedEnd: detectedAt
+                )
+                recordEmitted(
+                    EmittedRecord(
+                        full: RangeFingerprint(range: current.range, fingerprint: current.fullFingerprint),
+                        parts: current.parts
+                    )
+                )
+                pending = nil
+                return detected
+            }
+
+            if Self.isCompletedStatement(current.text) {
+                pending = nil
+                return nil
+            }
         }
-        guard let latestAudio = latestAudioTime, let latestInstant = latestAudioInstant else {
-            return nil
-        }
 
-        let referenceAudioEnd: Duration
-        if let speechAudio = lastSpeechActivityAudioTime {
-            referenceAudioEnd = max(current.range.upperBound, speechAudio)
-        } else {
-            referenceAudioEnd = current.range.upperBound
-        }
-
-        guard latestAudio >= referenceAudioEnd else {
-            return nil
-        }
-
-        let silenceDuration = latestAudio - referenceAudioEnd
-        guard silenceDuration >= configuration.silenceThreshold else {
-            return nil
-        }
-
-        let speechEnd = resolveSpeechEndInstant(
-            for: current.range,
-            latestAudio: latestAudio,
-            latestInstant: latestInstant,
-            detectedEnd: now
-        )
-
-        let detected = DetectedQuestion(
-            segment: TranscriptSegment(text: current.text, range: current.range),
-            speechEnd: speechEnd,
-            detectedEnd: now
-        )
-
-        recordEmitted(RangeFingerprint(range: current.range, fingerprint: current.fullFingerprint))
-        pending = nil
-        return detected
-    }
-
-    private func resolveSpeechEndInstant(
-        for segmentRange: Range<Duration>,
-        latestAudio: Duration,
-        latestInstant: ContinuousClock.Instant,
-        detectedEnd: ContinuousClock.Instant
-    ) -> ContinuousClock.Instant {
-        let candidate: ContinuousClock.Instant
-        if let speechAudio = lastSpeechActivityAudioTime,
-           let speechInstant = lastSpeechActivityInstant,
-           speechAudio >= segmentRange.lowerBound
+        // Close stale unfinished non-question fragments once observed silence exceeds maxMergeGap.
+        if !Self.isQuestionEnding(current.text),
+           hasUnbrokenSilence(after: current.range.upperBound, atLeast: configuration.maxMergeGap)
         {
-            candidate = speechInstant
-        } else {
-            let delta = latestAudio - segmentRange.upperBound
-            candidate = latestInstant.advanced(by: .zero - delta)
+            pending = nil
         }
-        return min(candidate, detectedEnd)
+
+        return nil
     }
 
-    private func isDuplicateOfEmitted(_ incoming: RangeFingerprint) -> Bool {
-        for emitted in emittedHistory {
-            if incoming.range == emitted.range {
-                return true
+    private func qualifyingSilence(
+        after utteranceRange: Range<Duration>,
+        detectedEnd: ContinuousClock.Instant
+    ) -> SilenceQualification? {
+        let utteranceEnd = utteranceRange.upperBound
+        var effectiveSpeechEnd = utteranceEnd
+        var accumulatedSilence: Duration = .zero
+
+        for interval in activityTimeline {
+            if interval.range.upperBound <= utteranceEnd {
+                continue
             }
-            // Any callback wholly contained inside an already-emitted finalized range is a duplicate.
-            if incoming.range.lowerBound >= emitted.range.lowerBound
-                && incoming.range.upperBound <= emitted.range.upperBound
-            {
-                return true
+
+            let clippedStart = max(interval.range.lowerBound, utteranceEnd)
+            let clippedEnd = interval.range.upperBound
+            guard clippedEnd > clippedStart else {
+                continue
             }
-            // Same normalized text overlapping an already-emitted range is a duplicate callback.
-            if Self.rangesOverlap(incoming.range, emitted.range)
-                && incoming.fingerprint == emitted.fingerprint
-            {
+
+            if interval.isSpeechActive {
+                effectiveSpeechEnd = max(effectiveSpeechEnd, clippedEnd)
+                accumulatedSilence = .zero
+            } else {
+                accumulatedSilence += (clippedEnd - clippedStart)
+                if accumulatedSilence >= configuration.silenceThreshold {
+                    let speechEndInstant = resolveSpeechEndInstant(
+                        forAudioTime: effectiveSpeechEnd,
+                        detectedEnd: detectedEnd
+                    )
+                    return SilenceQualification(
+                        speechEndAudio: effectiveSpeechEnd,
+                        speechEndInstant: speechEndInstant
+                    )
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private func hasUnbrokenSilence(after audioTime: Duration, atLeast threshold: Duration) -> Bool {
+        guard threshold > .zero else {
+            return true
+        }
+        var accumulated: Duration = .zero
+        for interval in activityTimeline {
+            if interval.range.upperBound <= audioTime {
+                continue
+            }
+            let clippedStart = max(interval.range.lowerBound, audioTime)
+            let clippedEnd = interval.range.upperBound
+            guard clippedEnd > clippedStart else {
+                continue
+            }
+            if interval.isSpeechActive {
+                return false
+            }
+            accumulated += (clippedEnd - clippedStart)
+            if accumulated > threshold {
                 return true
             }
         }
         return false
+    }
+
+    private func resolveSpeechEndInstant(
+        forAudioTime audioTime: Duration,
+        detectedEnd: ContinuousClock.Instant
+    ) -> ContinuousClock.Instant {
+        // 1. Prefer an exact upper-bound match on a speech interval.
+        if let exactSpeech = activityTimeline.last(where: { $0.isSpeechActive && $0.range.upperBound == audioTime }) {
+            return min(exactSpeech.observedAt, detectedEnd)
+        }
+
+        // 2. Otherwise map from any interval containing audioTime.
+        if let containing = activityTimeline.last(where: {
+            $0.range.lowerBound <= audioTime && audioTime <= $0.range.upperBound
+        }) {
+            let delta = containing.range.upperBound - audioTime
+            let mapped = containing.observedAt.advanced(by: .zero - delta)
+            return min(mapped, detectedEnd)
+        }
+
+        // 3. Fallback to the closest interval after or before audioTime.
+        if let anchor = activityTimeline.first(where: { $0.range.lowerBound >= audioTime }) ?? activityTimeline.last {
+            let delta = anchor.range.upperBound - audioTime
+            let mapped = anchor.observedAt.advanced(by: .zero - delta)
+            return min(mapped, detectedEnd)
+        }
+
+        return detectedEnd
+    }
+
+    private func isDuplicateOfEmitted(_ incoming: RangeFingerprint) -> Bool {
+        for emitted in emittedHistory {
+            if matchesDuplicate(incoming, against: emitted.full) {
+                return true
+            }
+            for part in emitted.parts {
+                if matchesDuplicate(incoming, against: part) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func matchesDuplicate(
+        _ incoming: RangeFingerprint,
+        against existing: RangeFingerprint
+    ) -> Bool {
+        guard incoming.fingerprint == existing.fingerprint else {
+            return false
+        }
+        if incoming.range == existing.range {
+            return true
+        }
+        if incoming.range.lowerBound >= existing.range.lowerBound
+            && incoming.range.upperBound <= existing.range.upperBound
+        {
+            return true
+        }
+        return Self.rangesOverlap(incoming.range, existing.range)
     }
 
     private func isDuplicateWithinPending(
@@ -491,7 +718,7 @@ public struct QuestionDetector: Sendable {
         return false
     }
 
-    private mutating func recordEmitted(_ record: RangeFingerprint) {
+    private mutating func recordEmitted(_ record: EmittedRecord) {
         emittedHistory.append(record)
         if emittedHistory.count > configuration.maxDedupeHistory {
             emittedHistory.removeFirst(emittedHistory.count - configuration.maxDedupeHistory)

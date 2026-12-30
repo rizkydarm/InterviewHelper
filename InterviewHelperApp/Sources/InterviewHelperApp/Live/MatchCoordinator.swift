@@ -10,13 +10,15 @@ final class MatchCoordinator {
     private let picker: any ImportPicker
     private let surface: any OverlaySurface
     private let clock: any MatchClock
-    private let worker = LiveMatchWorker()
+    private let workExecutor: any LiveMatchWorkExecutor
+    private let latestSearchVersion = LatestVersionTracker()
 
     private(set) var phase: MatchPhase = .idle
     private(set) var lastRenderedState: OverlayState = .empty
     private(set) var lastTimingRecord: MatchTimingRecord?
 
     private var isLaunched = false
+    private var isInitialLoadSettled = false
     private var isShuttingDown = false
     private var isRunning = false
     private var automaticPhase: AutomaticMatchPhase = .idle
@@ -45,7 +47,7 @@ final class MatchCoordinator {
     private var latestACPStatus: ACPStatus?
 
     private var isPickerActive = false
-    private var isImportInFlight = false
+    private var isImportAdmitted = false
 
     private var initialLoadTask: Task<Void, Never>?
     private var importTask: Task<Void, Never>?
@@ -63,7 +65,8 @@ final class MatchCoordinator {
         settings: any SettingsStore,
         picker: any ImportPicker,
         surface: any OverlaySurface,
-        clock: any MatchClock = SystemMatchClock()
+        clock: any MatchClock = SystemMatchClock(),
+        workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker()
     ) {
         self.transport = transport
         self.audio = audio
@@ -72,6 +75,7 @@ final class MatchCoordinator {
         self.picker = picker
         self.surface = surface
         self.clock = clock
+        self.workExecutor = workExecutor
     }
 
     func launch() {
@@ -150,11 +154,13 @@ final class MatchCoordinator {
         searchTask = nil
 
         isRunning = false
+        isPickerActive = false
+        isImportAdmitted = false
         automaticPhase = .idle
         selectionState = nil
         latestTranscript = nil
         isNoHit = false
-        searchVersion &+= 1
+        _ = advanceSearchVersion()
         searchState = nil
         latestAudioStatus = nil
         latestACPStatus = nil
@@ -176,6 +182,13 @@ final class MatchCoordinator {
     // MARK: - Initial Store Load
 
     private func loadInitialSnapshot() async {
+        defer {
+            if !isShuttingDown {
+                isInitialLoadSettled = true
+            }
+            initialLoadTask = nil
+        }
+
         do {
             let loaded = try await store.current()
             guard !Task.isCancelled, !isShuttingDown else {
@@ -184,6 +197,12 @@ final class MatchCoordinator {
             // Do not overwrite a newer import committed while initial load was in flight.
             if loaded.revision > snapshot.revision ||
                 (snapshot.revision == 0 && snapshot.notes.isEmpty && !loaded.diagnostics.isEmpty) {
+                if loaded.revision != snapshot.revision {
+                    invalidateActiveQuestion()
+                    if isRunning {
+                        automaticPhase = .listening
+                    }
+                }
                 snapshot = loaded
                 importMessages = DisplayProjection.formatImportMessages(snapshot: loaded)
                 refreshOpenSearchIfNeeded()
@@ -277,7 +296,7 @@ final class MatchCoordinator {
         selectionState = nil
         latestTranscript = nil
         isNoHit = false
-        searchVersion &+= 1
+        _ = advanceSearchVersion()
         searchState = nil
         latestAudioStatus = failure.map { .failed($0) }
         latestACPStatus = nil
@@ -390,7 +409,10 @@ final class MatchCoordinator {
     // MARK: - Question Detection & Matching Pipeline
 
     private func handleQuestionEnd(_ detected: DetectedQuestion, interviewGeneration generation: UInt64) {
-        guard generation == interviewGeneration, isRunning, !isShuttingDown else {
+        guard generation == interviewGeneration,
+              isRunning,
+              !isShuttingDown,
+              isInitialLoadSettled else {
             return
         }
 
@@ -425,12 +447,12 @@ final class MatchCoordinator {
             deadline: deadline
         )
 
-        // Start local ranking concurrently off the main actor and cache privately.
+        // Start local ranking concurrently off the main actor on its own executor and cache privately.
         state.localRankTask = Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
-            let ranked = await self.worker.rankLocal(
+            let ranked = await self.workExecutor.rankLocal(
                 query: detected.segment.text,
                 in: capturedNotes,
                 limit: 3
@@ -469,12 +491,12 @@ final class MatchCoordinator {
             }
         }
 
-        // Prepare outbound MatchRequest off the main actor and invoke ACP transport.
+        // Prepare outbound MatchRequest independently of local ranking/search and invoke ACP transport.
         let acpTask = Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
-            let prepared = await self.worker.prepareRequest(
+            let prepared = await self.workExecutor.prepareRequest(
                 transcript: detected.segment.text,
                 notes: capturedNotes
             )
@@ -794,10 +816,10 @@ final class MatchCoordinator {
     }
 
     private func handleOpenSearch() {
-        searchVersion &+= 1
+        let version = advanceSearchVersion()
         searchTask?.cancel()
         searchTask = nil
-        searchState = SearchState(version: searchVersion, query: "", results: [])
+        searchState = SearchState(version: version, query: "", results: [])
         renderCurrentState()
     }
 
@@ -806,8 +828,7 @@ final class MatchCoordinator {
             return
         }
 
-        searchVersion &+= 1
-        let version = searchVersion
+        let version = advanceSearchVersion()
         searchTask?.cancel()
         searchTask = nil
 
@@ -822,11 +843,19 @@ final class MatchCoordinator {
             return
         }
 
+        let versionTracker = latestSearchVersion
         searchTask = Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
-            let results = await self.worker.rankSearchCandidates(query: query, in: capturedNotes)
+            guard let results = await self.workExecutor.rankSearchCandidates(
+                query: query,
+                in: capturedNotes,
+                version: version,
+                isCurrent: { versionTracker.matches($0) }
+            ) else {
+                return
+            }
             guard !Task.isCancelled,
                   !self.isShuttingDown,
                   let currentSearch = self.searchState,
@@ -847,7 +876,7 @@ final class MatchCoordinator {
             return
         }
 
-        searchVersion &+= 1
+        _ = advanceSearchVersion()
         searchTask?.cancel()
         searchTask = nil
         searchState = nil
@@ -872,7 +901,7 @@ final class MatchCoordinator {
         guard searchState != nil else {
             return
         }
-        searchVersion &+= 1
+        _ = advanceSearchVersion()
         searchTask?.cancel()
         searchTask = nil
         searchState = nil
@@ -889,15 +918,24 @@ final class MatchCoordinator {
     // MARK: - Import & Preferences
 
     private func handleImportNotes() {
-        guard !isPickerActive, !isImportInFlight, !isShuttingDown else {
+        guard !isPickerActive, !isImportAdmitted, !isShuttingDown else {
             return
         }
+        // Keep admission locked continuously across picker, initial-load wait, and store commit
+        // so double-import cannot race or overwrite importTask.
         isPickerActive = true
+        isImportAdmitted = true
 
         importTask = Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
+            defer {
+                self.isPickerActive = false
+                self.isImportAdmitted = false
+                self.importTask = nil
+            }
+
             let selectedURL = await self.picker.chooseMarkdown()
             self.isPickerActive = false
 
@@ -906,14 +944,11 @@ final class MatchCoordinator {
             }
 
             // Serialize behind initial store load if still running.
-            await self.initialLoadTask?.value
+            if let loadTask = self.initialLoadTask {
+                await loadTask.value
+            }
             guard !Task.isCancelled, !self.isShuttingDown else {
                 return
-            }
-
-            self.isImportInFlight = true
-            defer {
-                self.isImportInFlight = false
             }
 
             do {
@@ -945,7 +980,7 @@ final class MatchCoordinator {
         questionBarrier = clock.now
 
         snapshot = committed
-        searchVersion &+= 1
+        _ = advanceSearchVersion()
         searchTask?.cancel()
         searchTask = nil
         searchState = nil
@@ -972,9 +1007,11 @@ final class MatchCoordinator {
             guard let self else {
                 return
             }
+            defer {
+                self.isPickerActive = false
+                self.cliPickerTask = nil
+            }
             let selectedURL = await self.picker.chooseCLI()
-            self.isPickerActive = false
-            self.cliPickerTask = nil
 
             guard !Task.isCancelled, !self.isShuttingDown, let url = selectedURL else {
                 return
@@ -1085,6 +1122,12 @@ final class MatchCoordinator {
     }
 
     // MARK: - Helpers
+
+    private func advanceSearchVersion() -> UInt64 {
+        searchVersion &+= 1
+        latestSearchVersion.set(searchVersion)
+        return searchVersion
+    }
 
     private func nextInterviewGeneration() -> UInt64 {
         interviewGeneration &+= 1

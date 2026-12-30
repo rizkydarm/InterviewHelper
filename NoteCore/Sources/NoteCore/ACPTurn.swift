@@ -51,6 +51,7 @@ public enum ACPTurnFailure: Error, Sendable, Equatable {
     case rpcError(ACPRPCErrorCategory)
     case unexpectedStopReason(String)
     case invalidTerminalResult
+    case malformedNotification
     case responseValidation(MatchResponseError)
 }
 
@@ -164,7 +165,8 @@ public struct ACPTurnReducer: Sendable, Equatable {
             return handleTerminalResponse(result: result)
 
         case .errorResponse(let id, let error):
-            if let id, id != rpcID {
+            // Uncorrelated (absent/null) or mismatched IDs can never serve as a terminal for this turn.
+            guard let id, id == rpcID else {
                 return ACPTurnStep(outcome: .ignored)
             }
             if state == .cancelling {
@@ -192,14 +194,34 @@ public struct ACPTurnReducer: Sendable, Equatable {
             return ACPTurnStep(outcome: .ignored)
         }
 
-        if let incomingSessionID = paramsDict["sessionId"]?.stringValue,
-           incomingSessionID != sessionID {
-            return ACPTurnStep(outcome: .ignored)
+        if let sessionIDValue = paramsDict["sessionId"] {
+            guard let incomingSessionID = sessionIDValue.stringValue else {
+                if state == .cancelling {
+                    return ACPTurnStep(outcome: .ignored)
+                }
+                let failure = ACPTurnFailure.malformedNotification
+                state = .failed(failure)
+                assembledText.removeAll(keepingCapacity: false)
+                assembledByteCount = 0
+                return ACPTurnStep(outcome: .failed(failure))
+            }
+            guard incomingSessionID == sessionID else {
+                return ACPTurnStep(outcome: .ignored)
+            }
         }
 
         if let taggedRPCIDValue = paramsDict["rpcId"] ?? paramsDict["requestId"] {
-            guard let taggedRPCID = ACPRPCID(jsonValue: taggedRPCIDValue),
-                  taggedRPCID == rpcID else {
+            guard let taggedRPCID = ACPRPCID(jsonValue: taggedRPCIDValue) else {
+                if state == .cancelling {
+                    return ACPTurnStep(outcome: .ignored)
+                }
+                let failure = ACPTurnFailure.malformedNotification
+                state = .failed(failure)
+                assembledText.removeAll(keepingCapacity: false)
+                assembledByteCount = 0
+                return ACPTurnStep(outcome: .failed(failure))
+            }
+            guard taggedRPCID == rpcID else {
                 return ACPTurnStep(outcome: .ignored)
             }
         }
@@ -252,26 +274,33 @@ public struct ACPTurnReducer: Sendable, Equatable {
         guard case .object(let resultDict) = result else {
             let failure = ACPTurnFailure.invalidTerminalResult
             state = .failed(failure)
+            assembledText.removeAll(keepingCapacity: false)
+            assembledByteCount = 0
             return ACPTurnStep(outcome: .failed(failure))
         }
 
-        if let stopReasonValue = resultDict["stopReason"], stopReasonValue != .null {
-            guard let stopReason = stopReasonValue.stringValue else {
-                let failure = ACPTurnFailure.invalidTerminalResult
-                state = .failed(failure)
-                return ACPTurnStep(outcome: .failed(failure))
-            }
-            switch stopReason {
-            case "end_turn":
-                break
-            case "cancelled":
-                state = .cancelled
-                return ACPTurnStep(outcome: .cancelled)
-            default:
-                let failure = ACPTurnFailure.unexpectedStopReason(stopReason)
-                state = .failed(failure)
-                return ACPTurnStep(outcome: .failed(failure))
-            }
+        guard let stopReason = resultDict["stopReason"]?.stringValue else {
+            let failure = ACPTurnFailure.invalidTerminalResult
+            state = .failed(failure)
+            assembledText.removeAll(keepingCapacity: false)
+            assembledByteCount = 0
+            return ACPTurnStep(outcome: .failed(failure))
+        }
+
+        switch stopReason {
+        case "end_turn":
+            break
+        case "cancelled":
+            state = .cancelled
+            assembledText.removeAll(keepingCapacity: false)
+            assembledByteCount = 0
+            return ACPTurnStep(outcome: .cancelled)
+        default:
+            let failure = ACPTurnFailure.unexpectedStopReason(stopReason)
+            state = .failed(failure)
+            assembledText.removeAll(keepingCapacity: false)
+            assembledByteCount = 0
+            return ACPTurnStep(outcome: .failed(failure))
         }
 
         do {

@@ -276,4 +276,39 @@ final class ACPFramesTests: XCTestCase {
             .protocolFailure
         )
     }
+
+    func testHandshakeParserRejectsUnsupportedProtocolVersionsAndWronglyTypedModelFields() {
+        // Unsupported or missing protocolVersion must be rejected.
+        let invalidInitResults: [ACPJSONValue] = [
+            .object([:]),
+            .object(["protocolVersion": .null]),
+            .object(["protocolVersion": .int(0)]),
+            .object(["protocolVersion": .int(2)]),
+            .object(["protocolVersion": .int(99)]),
+            .object(["protocolVersion": .string("1")]),
+            .object(["protocolVersion": .bool(true)]),
+        ]
+        for candidate in invalidInitResults {
+            XCTAssertThrowsError(try ACPHandshakeParser.parseInitializeResult(candidate)) { error in
+                XCTAssertEqual(error as? ACPHandshakeError, .invalidInitializeResult)
+            }
+        }
+
+        // Wrongly typed modelId / currentModelId fields must be rejected.
+        let invalidModelResults: [ACPJSONValue] = [
+            .object(["modelId": .int(1)]),
+            .object(["modelId": .null]),
+            .object(["modelId": .bool(true)]),
+            .object(["modelId": .array([])]),
+            .object(["currentModelId": .int(42)]),
+            .object(["currentModelId": .null]),
+            .object(["currentModelId": .object([:])]),
+            .string("gemini-helium-medium"),
+        ]
+        for candidate in invalidModelResults {
+            XCTAssertThrowsError(try ACPHandshakeParser.validateSetModelResult(candidate)) { error in
+                XCTAssertEqual(error as? ACPHandshakeError, .invalidSetModelResult)
+            }
+        }
+    }
 }

@@ -333,4 +333,76 @@ final class ACPTurnTests: XCTestCase {
         )
         XCTAssertEqual(reducer.state, .cancelled)
     }
+
+    func testUncorrelatedErrorDoesNotTerminateRunningOrCancellingTurn() throws {
+        let n1 = try XCTUnwrap(NoteID(rawValue: "n001"))
+        let gen = ACPGenerationToken(command: 1, incarnation: 1, turn: 6)
+
+        var runningReducer = ACPTurnReducer(generation: gen, sessionID: "sess-1", rpcID: .int(30), allowedIDs: [n1])
+        let uncorrelatedError: ACPFrame = .errorResponse(
+            id: nil,
+            error: ACPRPCError(code: -32600, message: "Invalid request")
+        )
+        XCTAssertEqual(runningReducer.receive(uncorrelatedError, generation: gen), ACPTurnStep(outcome: .ignored))
+        XCTAssertEqual(runningReducer.state, .running)
+
+        runningReducer.beginCancellation()
+        XCTAssertEqual(runningReducer.receive(uncorrelatedError, generation: gen), ACPTurnStep(outcome: .ignored))
+        XCTAssertEqual(runningReducer.state, .cancelling)
+
+        // Only a correlated response/error for rpcID completes cancellation drain.
+        let correlatedError: ACPFrame = .errorResponse(
+            id: .int(30),
+            error: ACPRPCError(code: -32800, message: "Cancelled")
+        )
+        XCTAssertEqual(runningReducer.receive(correlatedError, generation: gen), ACPTurnStep(outcome: .cancelled))
+        XCTAssertEqual(runningReducer.state, .cancelled)
+    }
+
+    func testMalformedIdentifiersAndMissingOrNullStopReasonAreRejected() throws {
+        let n1 = try XCTUnwrap(NoteID(rawValue: "n001"))
+        let gen = ACPGenerationToken(command: 1, incarnation: 1, turn: 7)
+
+        // Non-string sessionId must NOT be treated like an absent tag.
+        for badSessionID in [ACPJSONValue.int(123), .null, .bool(true), .object([:])] {
+            var reducer = ACPTurnReducer(generation: gen, sessionID: "sess-1", rpcID: .int(40), allowedIDs: [n1])
+            let frame: ACPFrame = .notification(
+                method: "session/update",
+                params: .object([
+                    "sessionId": badSessionID,
+                    "update": .object([
+                        "sessionUpdate": .string("agent_message_chunk"),
+                        "content": .object([
+                            "type": .string("text"),
+                            "text": .string("{\"matched_id\":\"n001\",\"alternatives\":[],\"confidence\":0.9}"),
+                        ]),
+                    ]),
+                ])
+            )
+            XCTAssertEqual(reducer.receive(frame, generation: gen), ACPTurnStep(outcome: .failed(.malformedNotification)))
+            XCTAssertEqual(reducer.assembledText, "")
+        }
+
+        // Missing, null, or wrongly typed stopReason must be rejected even with valid assembled JSON.
+        let badResults: [ACPJSONValue] = [
+            .object([:]),
+            .object(["stopReason": .null]),
+            .object(["stopReason": .int(1)]),
+            .object(["stopReason": .bool(true)]),
+        ]
+        for badResult in badResults {
+            var reducer = ACPTurnReducer(generation: gen, sessionID: "sess-1", rpcID: .int(41), allowedIDs: [n1])
+            _ = reducer.receive(
+                makeChunkFrame(
+                    sessionID: "sess-1",
+                    text: "{\"matched_id\":\"n001\",\"alternatives\":[],\"confidence\":0.9}"
+                ),
+                generation: gen
+            )
+            XCTAssertEqual(
+                reducer.receive(.response(id: .int(41), result: badResult), generation: gen),
+                ACPTurnStep(outcome: .failed(.invalidTerminalResult))
+            )
+        }
+    }
 }

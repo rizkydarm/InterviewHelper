@@ -1,6 +1,8 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 struct ACPExecutableDiscovery: Sendable {
@@ -86,8 +88,14 @@ enum ACPChildEvent: Sendable {
 
 protocol ACPChildProcess: Sendable {
     var events: AsyncStream<ACPChildEvent> { get }
-    func write(_ data: Data) async throws
+    func write(_ data: Data, shouldSend: @escaping @Sendable () -> Bool) async throws
     func terminate() async
+}
+
+extension ACPChildProcess {
+    func write(_ data: Data) async throws {
+        try await write(data, shouldSend: { true })
+    }
 }
 
 struct ACPChildSpawnResult: Sendable {
@@ -146,18 +154,24 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         var terminated = false
         var streamFinished = false
         var stdinClosed = false
+        var wakePipeClosed = false
     }
 
     private let process: Process
     private let stdinPipe: Pipe
     private let stdoutPipe: Pipe
     private let stderrPipe: Pipe
+    private let wakePipe: Pipe
     private let workingDirectoryURL: URL
     private let continuation: AsyncStream<ACPChildEvent>.Continuation
     private let lock = NSLock()
     private let stdinQueue = DispatchQueue(label: "com.interviewnotehelper.acp.stdin", qos: .userInitiated)
     private let lifecycleQueue = DispatchQueue(label: "com.interviewnotehelper.acp.lifecycle", qos: .utility)
     private var state = State()
+
+    var processIdentifier: Int32 {
+        process.processIdentifier
+    }
 
     init(executablePath: String, workingDirectoryURL: URL) throws {
         let (stream, continuation) = AsyncStream<ACPChildEvent>.makeStream()
@@ -169,6 +183,7 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        let wakePipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = ["acp"]
@@ -178,14 +193,15 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        #if canImport(Darwin)
-        _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        #endif
+        Self.configureNonBlocking(stdinPipe.fileHandleForWriting.fileDescriptor)
+        Self.configureNonBlocking(wakePipe.fileHandleForReading.fileDescriptor)
+        Self.configureNonBlocking(wakePipe.fileHandleForWriting.fileDescriptor)
 
         self.process = process
         self.stdinPipe = stdinPipe
         self.stdoutPipe = stdoutPipe
         self.stderrPipe = stderrPipe
+        self.wakePipe = wakePipe
 
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -217,6 +233,8 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
             try? stdoutPipe.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForReading.close()
             try? stderrPipe.fileHandleForWriting.close()
+            try? wakePipe.fileHandleForReading.close()
+            try? wakePipe.fileHandleForWriting.close()
             continuation.finish()
             throw MatchTransportError.processFailed
         }
@@ -227,7 +245,11 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         try? stderrPipe.fileHandleForWriting.close()
     }
 
-    func write(_ data: Data) async throws {
+    deinit {
+        closeWakePipe()
+    }
+
+    func write(_ data: Data, shouldSend: @escaping @Sendable () -> Bool) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             stdinQueue.async { [weak self] in
                 guard let self else {
@@ -241,8 +263,12 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
                     continuation.resume(throwing: MatchTransportError.processFailed)
                     return
                 }
+                guard shouldSend() else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 do {
-                    try self.stdinPipe.fileHandleForWriting.write(contentsOf: data)
+                    try self.writeAllInterruptible(data)
                     continuation.resume()
                 } catch {
                     self.withLock { state in
@@ -266,12 +292,11 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
             return true
         }
 
+        // Interrupt any blocked stdin write immediately before signaling child or draining stdinQueue.
+        signalWakePipe()
+
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-        await closeStdinSerialized()
-        try? stdoutPipe.fileHandleForReading.close()
-        try? stderrPipe.fileHandleForReading.close()
 
         if shouldFinishStream {
             continuation.finish()
@@ -284,20 +309,143 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
             if process.isRunning {
-                #if canImport(Darwin)
+                #if canImport(Darwin) || canImport(Glibc)
                 let pid = process.processIdentifier
                 if pid > 0 {
                     _ = kill(pid, SIGKILL)
                 }
                 #endif
-                for _ in 0..<4 {
+                for _ in 0..<10 {
                     if !process.isRunning { break }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
             }
         }
 
+        await closeStdinSerialized()
+        closeWakePipe()
+        try? stdoutPipe.fileHandleForReading.close()
+        try? stderrPipe.fileHandleForReading.close()
+
         try? FileManager.default.removeItem(at: workingDirectoryURL)
+    }
+
+    private static func configureNonBlocking(_ fd: Int32) {
+        #if canImport(Darwin) || canImport(Glibc)
+        guard fd >= 0 else { return }
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        #endif
+        #if canImport(Darwin)
+        _ = fcntl(fd, F_SETNOSIGPIPE, 1)
+        #endif
+    }
+
+    private func signalWakePipe() {
+        let wakeFD: Int32? = withLock { state in
+            guard !state.wakePipeClosed else { return nil }
+            return wakePipe.fileHandleForWriting.fileDescriptor
+        }
+        guard let wakeFD, wakeFD >= 0 else { return }
+        var byte: UInt8 = 1
+        #if canImport(Darwin)
+        _ = Darwin.write(wakeFD, &byte, 1)
+        #elseif canImport(Glibc)
+        _ = Glibc.write(wakeFD, &byte, 1)
+        #endif
+    }
+
+    private func closeWakePipe() {
+        let shouldClose = withLock { state -> Bool in
+            guard !state.wakePipeClosed else { return false }
+            state.wakePipeClosed = true
+            return true
+        }
+        guard shouldClose else { return }
+        try? wakePipe.fileHandleForReading.close()
+        try? wakePipe.fileHandleForWriting.close()
+    }
+
+    private func writeAllInterruptible(_ data: Data) throws {
+        guard !data.isEmpty else {
+            return
+        }
+        let stdinFD = stdinPipe.fileHandleForWriting.fileDescriptor
+        let wakeReadFD = wakePipe.fileHandleForReading.fileDescriptor
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else {
+                return
+            }
+            let totalCount = rawBuffer.count
+            var offset = 0
+
+            while offset < totalCount {
+                let stillOpen = withLock { state in
+                    !state.terminated && !state.stdinClosed
+                }
+                guard stillOpen else {
+                    throw MatchTransportError.processFailed
+                }
+
+                let pointer = baseAddress.advanced(by: offset)
+                let remaining = totalCount - offset
+                #if canImport(Darwin)
+                let written = Darwin.write(stdinFD, pointer, remaining)
+                #elseif canImport(Glibc)
+                let written = Glibc.write(stdinFD, pointer, remaining)
+                #else
+                let written = -1
+                #endif
+
+                if written > 0 {
+                    offset += written
+                    continue
+                }
+                if written == 0 {
+                    throw MatchTransportError.processFailed
+                }
+
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    var fds: [pollfd] = [
+                        pollfd(fd: stdinFD, events: Int16(POLLOUT), revents: 0),
+                        pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
+                    ]
+                    let pollResult: Int32 = fds.withUnsafeMutableBufferPointer { buffer in
+                        #if canImport(Darwin)
+                        return Darwin.poll(buffer.baseAddress, nfds_t(buffer.count), 100)
+                        #elseif canImport(Glibc)
+                        return Glibc.poll(buffer.baseAddress, nfds_t(buffer.count), 100)
+                        #else
+                        return -1
+                        #endif
+                    }
+                    if pollResult < 0 {
+                        if errno == EINTR {
+                            continue
+                        }
+                        throw MatchTransportError.processFailed
+                    }
+                    let wakeRevents = fds[1].revents
+                    if (wakeRevents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                        throw MatchTransportError.processFailed
+                    }
+                    let stdinRevents = fds[0].revents
+                    if (stdinRevents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        throw MatchTransportError.processFailed
+                    }
+                    continue
+                }
+
+                throw MatchTransportError.processFailed
+            }
+        }
     }
 
     private func closeStdinSerialized() async {
@@ -360,6 +508,8 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
             }
             return .scheduleGrace
         }
+
+        signalWakePipe()
 
         switch action {
         case .emitNow(let code):

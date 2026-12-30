@@ -507,16 +507,13 @@ public enum ACPHandshakeParser: Sendable, Equatable {
     }
 
     public static func parseInitializeResult(_ result: ACPJSONValue) throws -> Int {
-        guard case .object(let dict) = result else {
+        guard case .object(let dict) = result,
+              let versionValue = dict["protocolVersion"],
+              let version = versionValue.intValue,
+              version == ACPProtocolConstants.protocolVersion else {
             throw ACPHandshakeError.invalidInitializeResult
         }
-        if let versionValue = dict["protocolVersion"] {
-            guard let version = versionValue.intValue, version >= 1 else {
-                throw ACPHandshakeError.invalidInitializeResult
-            }
-            return version
-        }
-        return ACPProtocolConstants.protocolVersion
+        return version
     }
 
     public static func parseSessionNewResult(_ result: ACPJSONValue) throws -> String {
@@ -536,11 +533,21 @@ public enum ACPHandshakeParser: Sendable, Equatable {
         case .null:
             return
         case .object(let dict):
-            if let modelID = dict["modelId"]?.stringValue, modelID != expectedModelID {
-                throw ACPHandshakeError.unexpectedModel(modelID)
+            if let modelIDValue = dict["modelId"] {
+                guard let modelID = modelIDValue.stringValue else {
+                    throw ACPHandshakeError.invalidSetModelResult
+                }
+                guard modelID == expectedModelID else {
+                    throw ACPHandshakeError.unexpectedModel(modelID)
+                }
             }
-            if let currentModelID = dict["currentModelId"]?.stringValue, currentModelID != expectedModelID {
-                throw ACPHandshakeError.unexpectedModel(currentModelID)
+            if let currentModelIDValue = dict["currentModelId"] {
+                guard let currentModelID = currentModelIDValue.stringValue else {
+                    throw ACPHandshakeError.invalidSetModelResult
+                }
+                guard currentModelID == expectedModelID else {
+                    throw ACPHandshakeError.unexpectedModel(currentModelID)
+                }
             }
             return
         default:
@@ -552,12 +559,6 @@ public enum ACPHandshakeParser: Sendable, Equatable {
         var fragments: [String] = [error.message]
         collectTextFragments(from: error.data, into: &fragments)
         let combined = fragments.joined(separator: " ").lowercased()
-
-        if error.code == -32800
-            || combined.contains("cancelled")
-            || combined.contains("canceled") {
-            return .cancelled
-        }
 
         if error.code == -32000
             || error.code == 401
@@ -601,6 +602,12 @@ public enum ACPHandshakeParser: Sendable, Equatable {
             || combined.contains("dns")
             || combined.contains("tls handshake") {
             return .offline
+        }
+
+        if error.code == -32800
+            || combined.contains("cancelled")
+            || combined.contains("canceled") {
+            return .cancelled
         }
 
         return .protocolFailure
