@@ -4,6 +4,9 @@ import PackageDescription
 
 let package = Package(
     name: "NoteCore",
+    platforms: [
+        .macOS("26.0"),
+    ],
     products: [
         .library(
             name: "NoteCore",
