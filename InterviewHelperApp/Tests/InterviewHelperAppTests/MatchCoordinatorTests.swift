@@ -816,7 +816,8 @@ final class MatchCoordinatorTests: XCTestCase {
         XCTAssertEqual(display.id, NoteID(rawValue: "n001"))
         XCTAssertEqual(display.source, .agy)
         XCTAssertEqual(display.candidates.map(\.id.rawValue), ["n001", "n004", "n003"])
-        XCTAssertEqual(display.rows.map(\.number), [1, 2])
+        // n001 has 3 keywords ("返却箱, 色分け, 月面図書館") and 2 starters, producing 3 numbered DisplayRows.
+        XCTAssertEqual(display.rows.map(\.number), [1, 2, 3])
         XCTAssertEqual(display.transcript, questionText)
         XCTAssertNotNil(fullAnswer)
         XCTAssertFalse(expanded)

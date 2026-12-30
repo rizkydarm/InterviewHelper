@@ -282,7 +282,6 @@ actor SystemAudioService: InterviewAudioService {
         activeSession = nil
         current.detector.reset()
         current.lastVolatile = nil
-        current.sink.finish(withTerminalStatus: .failed(failure))
 
         let prepared = current.prepared
         let capture = current.captureSession
@@ -300,6 +299,9 @@ actor SystemAudioService: InterviewAudioService {
         }
         pendingTeardownTask = teardown
         await teardown.value
+
+        // Emit terminal failure and finish stream only after capture/prepared teardown completes.
+        current.sink.finish(withTerminalStatus: .failed(failure))
     }
 
     private func runSession(
