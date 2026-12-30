@@ -29,14 +29,14 @@ final class SystemAudioTests: XCTestCase {
     }
 
     private final class FakePreparedContext: PreparedTranscriptionContext, @unchecked Sendable {
-        private let cancelledFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+        private let cancelCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-        var wasCancelled: Bool {
-            cancelledFlag.withLock { $0 }
+        var cancelCount: Int {
+            cancelCountLock.withLock { $0 }
         }
 
         func cancel() async {
-            cancelledFlag.withLock { $0 = true }
+            cancelCountLock.withLock { $0 += 1 }
         }
     }
 
@@ -868,7 +868,7 @@ final class SystemAudioTests: XCTestCase {
         let events1 = await collectAllEvents(from: stream1)
         XCTAssertEqual(events1, [.status(.checking), .status(.failed(.assets))])
 
-        // 2. Unexpected CancellationError during capture start emits .failed(.capture) and cancels prepared context.
+        // 2. Unexpected CancellationError during capture start emits .failed(.capture) and cancels prepared context ONCE.
         backend.update {
             $0.prepareError = nil
             $0.startError = CancellationError()
@@ -876,19 +876,29 @@ final class SystemAudioTests: XCTestCase {
         let stream2 = await service.start(generation: 2)
         let events2 = await collectAllEvents(from: stream2)
         XCTAssertEqual(events2, [.status(.checking), .status(.failed(.capture))])
-        XCTAssertEqual(backend.prepared(for: 2)?.wasCancelled, true)
+        XCTAssertEqual(backend.prepared(for: 2)?.cancelCount, 1)
 
-        // 3. Subsequent retry with healthy backend reaches .listening cleanly.
-        backend.update { $0.startError = nil }
+        // 3. Typed AudioFailure during capture start also cancels prepared context strictly ONCE.
+        backend.update {
+            $0.startError = nil
+            $0.startFailure = .capture
+        }
         let stream3 = await service.start(generation: 3)
-        var iter3 = stream3.makeAsyncIterator()
-        let r1 = await iter3.next()
+        let events3 = await collectAllEvents(from: stream3)
+        XCTAssertEqual(events3, [.status(.checking), .status(.failed(.capture))])
+        XCTAssertEqual(backend.prepared(for: 3)?.cancelCount, 1)
+
+        // 4. Subsequent retry with healthy backend reaches .listening cleanly.
+        backend.update { $0.startFailure = nil }
+        let stream4 = await service.start(generation: 4)
+        var iter4 = stream4.makeAsyncIterator()
+        let r1 = await iter4.next()
         XCTAssertEqual(r1, .status(.checking))
-        let r2 = await iter3.next()
+        let r2 = await iter4.next()
         XCTAssertEqual(r2, .status(.listening))
 
-        await service.stop(generation: 4)
-        let r3 = await iter3.next()
+        await service.stop(generation: 5)
+        let r3 = await iter4.next()
         XCTAssertEqual(r3, .status(.stopped))
     }
 }

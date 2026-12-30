@@ -46,8 +46,12 @@ final class MatchCoordinator {
     private var latestAudioStatus: AudioStatus?
     private var latestACPStatus: ACPStatus?
 
-    private var isPickerActive = false
-    private var isImportAdmitted = false
+    private enum ModalPickerCommand {
+        case importNotes
+        case chooseCLI
+    }
+
+    private var activePickerCommand: ModalPickerCommand?
 
     private var initialLoadTask: Task<Void, Never>?
     private var importTask: Task<Void, Never>?
@@ -154,8 +158,7 @@ final class MatchCoordinator {
         searchTask = nil
 
         isRunning = false
-        isPickerActive = false
-        isImportAdmitted = false
+        activePickerCommand = nil
         automaticPhase = .idle
         selectionState = nil
         latestTranscript = nil
@@ -526,8 +529,11 @@ final class MatchCoordinator {
             }
 
             let allowedIDs = request.allowedIDs
+            let clock = self.clock
             do {
-                let selection = try await self.transport.match(request)
+                let selection = try await self.transport.match(request, canDispatch: {
+                    clock.now < deadline
+                })
                 guard !Task.isCancelled else {
                     return
                 }
@@ -918,26 +924,25 @@ final class MatchCoordinator {
     // MARK: - Import & Preferences
 
     private func handleImportNotes() {
-        guard !isPickerActive, !isImportAdmitted, !isShuttingDown else {
+        guard activePickerCommand == nil, !isShuttingDown else {
             return
         }
-        // Keep admission locked continuously across picker, initial-load wait, and store commit
-        // so double-import cannot race or overwrite importTask.
-        isPickerActive = true
-        isImportAdmitted = true
+        // Serialize Import and Choose CLI across picker, initial-load wait, and store commit so
+        // mixed pickers can never race, clear each other's flag, or replace task handles.
+        activePickerCommand = .importNotes
 
         importTask = Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
             defer {
-                self.isPickerActive = false
-                self.isImportAdmitted = false
+                if self.activePickerCommand == .importNotes {
+                    self.activePickerCommand = nil
+                }
                 self.importTask = nil
             }
 
             let selectedURL = await self.picker.chooseMarkdown()
-            self.isPickerActive = false
 
             guard !Task.isCancelled, !self.isShuttingDown, let url = selectedURL else {
                 return
@@ -998,17 +1003,19 @@ final class MatchCoordinator {
     }
 
     private func handleChooseCLI() {
-        guard !isPickerActive, !isShuttingDown else {
+        guard activePickerCommand == nil, !isShuttingDown else {
             return
         }
-        isPickerActive = true
+        activePickerCommand = .chooseCLI
 
         cliPickerTask = Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
             defer {
-                self.isPickerActive = false
+                if self.activePickerCommand == .chooseCLI {
+                    self.activePickerCommand = nil
+                }
                 self.cliPickerTask = nil
             }
             let selectedURL = await self.picker.chooseCLI()

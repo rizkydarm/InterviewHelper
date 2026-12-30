@@ -31,11 +31,16 @@ actor ACPClient: ACPTransport {
         private enum State {
             case open
             case dispatched
-            case invalidated
+            case invalidated(expired: Bool)
         }
 
         private let lock = NSLock()
         private var state: State = .open
+        private let canDispatch: @Sendable () -> Bool
+
+        init(canDispatch: @escaping @Sendable () -> Bool = { true }) {
+            self.canDispatch = canDispatch
+        }
 
         /// Marks this write invalidated if it has not yet been dispatched.
         /// Returns `true` iff the write was prevented before dispatch.
@@ -44,7 +49,7 @@ actor ACPClient: ACPTransport {
             defer { lock.unlock() }
             switch state {
             case .open:
-                state = .invalidated
+                state = .invalidated(expired: false)
                 return true
             case .dispatched:
                 return false
@@ -54,10 +59,15 @@ actor ACPClient: ACPTransport {
         }
 
         /// Atomically acquires dispatch ownership immediately before writing to stdin.
+        /// Checks both prior invalidation and the coordinator-supplied expiry guard.
         func tryAcquireForDispatch() -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            guard state == .open else {
+            guard case .open = state else {
+                return false
+            }
+            guard canDispatch() else {
+                state = .invalidated(expired: true)
                 return false
             }
             state = .dispatched
@@ -67,7 +77,19 @@ actor ACPClient: ACPTransport {
         var wasDispatched: Bool {
             lock.lock()
             defer { lock.unlock() }
-            return state == .dispatched
+            if case .dispatched = state {
+                return true
+            }
+            return false
+        }
+
+        var wasExpired: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if case .invalidated(let expired) = state {
+                return expired
+            }
+            return false
         }
     }
 
@@ -270,8 +292,14 @@ actor ACPClient: ACPTransport {
 
     // MARK: - MatchTransport
 
-    func match(_ request: MatchRequest) async throws -> MatchSelection {
+    func match(
+        _ request: MatchRequest,
+        canDispatch: @escaping @Sendable () -> Bool
+    ) async throws -> MatchSelection {
         try Task.checkCancellation()
+        guard canDispatch() else {
+            throw MatchTransportError.timeout
+        }
 
         let validated: ACPValidatedMatchRequest
         do {
@@ -281,6 +309,9 @@ actor ACPClient: ACPTransport {
         }
 
         try Task.checkCancellation()
+        guard canDispatch() else {
+            throw MatchTransportError.timeout
+        }
 
         guard var current = incarnation else {
             throw transportErrorForUnavailableState()
@@ -298,7 +329,7 @@ actor ACPClient: ACPTransport {
             turn: turnID
         )
 
-        let writeGate = WriteGate()
+        let writeGate = WriteGate(canDispatch: canDispatch)
         let reducer = ACPTurnReducer(
             generation: token,
             sessionID: sessionID,
@@ -327,7 +358,8 @@ actor ACPClient: ACPTransport {
                 sessionID: sessionID,
                 promptText: validated.promptText,
                 child: child,
-                writeGate: writeGate
+                writeGate: writeGate,
+                canDispatch: canDispatch
             )
         } onCancel: {
             _ = writeGate.invalidateIfUnsent()
@@ -343,13 +375,20 @@ actor ACPClient: ACPTransport {
         sessionID: String,
         promptText: String,
         child: any ACPChildProcess,
-        writeGate: WriteGate
+        writeGate: WriteGate,
+        canDispatch: @escaping @Sendable () -> Bool
     ) async throws -> MatchSelection {
         if Task.isCancelled {
             _ = writeGate.invalidateIfUnsent()
             cancelTurn(token: token, waiterAlreadyCancelled: true)
             finishedTurnResults.removeValue(forKey: token)
             throw CancellationError()
+        }
+        if !canDispatch() {
+            _ = writeGate.invalidateIfUnsent()
+            failUnsentActiveTurn(token: token)
+            finishedTurnResults.removeValue(forKey: token)
+            throw MatchTransportError.timeout
         }
 
         let payload: Data
@@ -376,8 +415,21 @@ actor ACPClient: ACPTransport {
 
         guard isTurnStillBusy(token: token) else {
             _ = writeGate.invalidateIfUnsent()
+            let finished = finishedTurnResults.removeValue(forKey: token)
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            if let finished {
+                return try finished.get()
+            }
+            throw MatchTransportError.unavailable
+        }
+
+        if !canDispatch() {
+            _ = writeGate.invalidateIfUnsent()
+            failUnsentActiveTurn(token: token)
             finishedTurnResults.removeValue(forKey: token)
-            throw Task.isCancelled ? CancellationError() : MatchTransportError.unavailable
+            throw MatchTransportError.timeout
         }
 
         Task {
@@ -386,7 +438,8 @@ actor ACPClient: ACPTransport {
                     writeGate.tryAcquireForDispatch()
                 })
             } catch is CancellationError {
-                // Prompt write was fenced before reaching child stdin.
+                // Prompt write was fenced before reaching child stdin (cancellation or coordinator expiry).
+                await self.handleTurnWriteFenced(token: token)
                 return
             } catch {
                 await self.handleTurnWriteFailure(token: token)
@@ -832,6 +885,22 @@ actor ACPClient: ACPTransport {
         retireIncarnation(expectedID: token.incarnation, newStatus: .error(.processFailed), scheduleRecovery: true)
     }
 
+    private func handleTurnWriteFenced(token: ACPGenerationToken) {
+        guard var current = incarnation,
+              current.id == token.incarnation,
+              case .busy(let sessionID, var turn) = current.phase,
+              turn.token == token else {
+            return
+        }
+        guard !turn.writeGate.wasDispatched else {
+            return
+        }
+        current.phase = .ready(sessionID: sessionID)
+        incarnation = current
+        let error: Error = turn.writeGate.wasExpired ? MatchTransportError.timeout : CancellationError()
+        resolveActiveTurn(&turn, with: .failure(error))
+    }
+
     private func handleTurnWriteFailure(token: ACPGenerationToken) {
         guard let current = incarnation,
               current.id == token.incarnation,
@@ -951,12 +1020,18 @@ actor ACPClient: ACPTransport {
                 }
             }
 
-        case .ready:
+        case .ready(let sessionID):
             if case .request(let requestID, let method, _) = frame {
                 let reply: ACPWireReply = method == "session/request_permission"
                     ? .denyPermission(id: requestID)
                     : .rejectMethod(id: requestID)
                 sendWireReply(reply, on: current.child)
+                retireIncarnation(
+                    expectedID: incarnationID,
+                    newStatus: .error(.protocolFailure),
+                    scheduleRecovery: true
+                )
+            } else if Self.isAmbiguousUnsolicitedOutput(frame, sessionID: sessionID, activeRPCID: nil) {
                 retireIncarnation(
                     expectedID: incarnationID,
                     newStatus: .error(.protocolFailure),
@@ -998,6 +1073,20 @@ actor ACPClient: ACPTransport {
                         scheduleRecovery: true
                     )
                 }
+                return
+            }
+
+            // Reject ambiguous untagged output (or response claiming this turn's RPC ID) before B's prompt
+            // actually dispatches to child stdin, atomically fencing B's unsent write and retiring the child.
+            if Self.isAmbiguousUnsolicitedOutput(frame, sessionID: sessionID, activeRPCID: turn.rpcID),
+               turn.writeGate.invalidateIfUnsent()
+            {
+                retireIncarnation(
+                    expectedID: incarnationID,
+                    newStatus: .error(.protocolFailure),
+                    waiterError: MatchTransportError.protocolFailure,
+                    scheduleRecovery: true
+                )
                 return
             }
 
@@ -1116,6 +1205,73 @@ actor ACPClient: ACPTransport {
                 current.phase = .drainingCancel(sessionID: sessionID, turn: draining)
                 incarnation = current
             }
+        }
+    }
+
+    private static func parseRPCID(from value: ACPJSONValue) -> ACPRPCID? {
+        switch value {
+        case .int(let intValue):
+            return .int(intValue)
+        case .string(let stringValue):
+            return .string(stringValue)
+        default:
+            return nil
+        }
+    }
+
+    /// Detects output that is ambiguous when no prompt has been dispatched yet (`.ready` or pre-dispatch `.busy`).
+    private static func isAmbiguousUnsolicitedOutput(
+        _ frame: ACPFrame,
+        sessionID: String,
+        activeRPCID: ACPRPCID?
+    ) -> Bool {
+        switch frame {
+        case .response(let id, _):
+            return activeRPCID != nil && id == activeRPCID
+
+        case .errorResponse(let id, _):
+            return activeRPCID != nil && id == activeRPCID
+
+        case .notification(let method, let params):
+            guard method == "session/update",
+                  let paramsDict = params?.objectValue else {
+                return false
+            }
+
+            if let sessionIDValue = paramsDict["sessionId"] {
+                guard let incomingSessionID = sessionIDValue.stringValue else {
+                    return true
+                }
+                guard incomingSessionID == sessionID else {
+                    return false
+                }
+            }
+
+            if let taggedRPCIDValue = paramsDict["rpcId"] ?? paramsDict["requestId"] {
+                guard let taggedRPCID = parseRPCID(from: taggedRPCIDValue) else {
+                    return true
+                }
+                // Explicitly tagged for an earlier/other turn -> not ambiguous for this turn.
+                guard let activeRPCID, taggedRPCID == activeRPCID else {
+                    return false
+                }
+                return true
+            }
+
+            guard let updateDict = paramsDict["update"]?.objectValue,
+                  let updateKind = updateDict["sessionUpdate"]?.stringValue else {
+                return false
+            }
+
+            switch updateKind {
+            case "agent_message_chunk", "tool_call", "tool_call_update":
+                return true
+            default:
+                return false
+            }
+
+        case .request:
+            return false
         }
     }
 

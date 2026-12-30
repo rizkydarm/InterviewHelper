@@ -275,6 +275,16 @@ actor SystemAudioService: InterviewAudioService {
         }
     }
 
+    private func takePreparedOwnership(generation: UInt64) -> (any PreparedTranscriptionContext)? {
+        guard var current = activeSession, current.generation == generation else {
+            return nil
+        }
+        let owned = current.prepared
+        current.prepared = nil
+        activeSession = current
+        return owned
+    }
+
     private func failCurrentSession(generation: UInt64, failure: AudioFailure) async {
         guard var current = activeSession, current.generation == generation else {
             return
@@ -399,6 +409,9 @@ actor SystemAudioService: InterviewAudioService {
         activeSession?.prepared = prepared
 
         // 4. Start ScreenCaptureKit audio-only capture + SpeechAnalyzer pipeline.
+        // Ownership of `prepared` now lives exclusively on `activeSession.prepared`:
+        // `failCurrentSession` (on failure while current) or `retireActiveSession` (on stop/supersession)
+        // performs the single teardown call.
         let captureSession: any AudioCaptureSession
         do {
             captureSession = try await backend.startCaptureSession(
@@ -406,19 +419,18 @@ actor SystemAudioService: InterviewAudioService {
                 prepared: prepared
             )
         } catch is CancellationError {
-            await prepared.cancel()
             if isCurrent(generation: generation), !Task.isCancelled {
                 await failCurrentSession(generation: generation, failure: .capture)
+            } else if let ownedPrepared = takePreparedOwnership(generation: generation) {
+                await ownedPrepared.cancel()
             }
             return
         } catch let failure as AudioFailure {
-            await prepared.cancel()
             if isCurrent(generation: generation) {
                 await failCurrentSession(generation: generation, failure: failure)
             }
             return
         } catch {
-            await prepared.cancel()
             if isCurrent(generation: generation) {
                 await failCurrentSession(generation: generation, failure: .capture)
             }
@@ -524,7 +536,7 @@ actor SystemAudioService: InterviewAudioService {
         }
         // Separate audio signal observation time from the detection instant stamped by the service clock.
         let detectedAt = clock.now
-        let detected = session.detector.ingestAudioActivity(
+        let detectedQuestions = session.detector.ingestAudioActivityBatch(
             range: range,
             isSpeechActive: isSpeechActive,
             observedAt: observedAt,
@@ -532,7 +544,7 @@ actor SystemAudioService: InterviewAudioService {
         )
         activeSession = session
 
-        if let question = detected {
+        for question in detectedQuestions {
             sink.emitEvent(.questionEnd(question))
         }
     }

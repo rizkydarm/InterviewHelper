@@ -1,7 +1,16 @@
 import NoteCore
 
 protocol MatchTransport: Sendable {
-    func match(_ request: MatchRequest) async throws -> MatchSelection
+    func match(
+        _ request: MatchRequest,
+        canDispatch: @escaping @Sendable () -> Bool
+    ) async throws -> MatchSelection
+}
+
+extension MatchTransport {
+    func match(_ request: MatchRequest) async throws -> MatchSelection {
+        try await match(request, canDispatch: { true })
+    }
 }
 
 enum MatchTransportError: Error, Sendable, Equatable {

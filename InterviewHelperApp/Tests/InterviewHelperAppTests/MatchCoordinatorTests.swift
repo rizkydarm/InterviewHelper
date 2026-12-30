@@ -232,7 +232,13 @@ final class MatchCoordinatorTests: XCTestCase {
             statusContinuations[generation]?.yield(status)
         }
 
-        func match(_ request: MatchRequest) async throws -> MatchSelection {
+        func match(
+            _ request: MatchRequest,
+            canDispatch: @escaping @Sendable () -> Bool
+        ) async throws -> MatchSelection {
+            guard canDispatch() else {
+                throw MatchTransportError.timeout
+            }
             receivedRequests.append(request)
             if let immediateError {
                 throw immediateError
@@ -360,9 +366,41 @@ final class MatchCoordinatorTests: XCTestCase {
         private var currentReleaseWaiters: [CheckedContinuation<Void, Never>] = []
         private var hasEnteredCurrent = false
 
+        private var suspendImport = false
+        private var importEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var importReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var hasEnteredImport = false
+
         init(initialSnapshot: NoteSnapshot, suspendCurrent: Bool = false) {
             self.currentResult = .success(initialSnapshot)
             self.suspendCurrent = suspendCurrent
+        }
+
+        func setSuspendImport(_ suspend: Bool) {
+            suspendImport = suspend
+            if !suspend {
+                releaseImport()
+            } else {
+                hasEnteredImport = false
+            }
+        }
+
+        func waitUntilImportEntered() async {
+            if hasEnteredImport {
+                return
+            }
+            await withCheckedContinuation { cont in
+                importEnteredWaiters.append(cont)
+            }
+        }
+
+        func releaseImport() {
+            suspendImport = false
+            let waiters = importReleaseWaiters
+            importReleaseWaiters.removeAll()
+            for cont in waiters {
+                cont.resume()
+            }
         }
 
         func enqueueImport(_ result: Result<NoteSnapshot, Error>) {
@@ -403,8 +441,19 @@ final class MatchCoordinatorTests: XCTestCase {
             return try currentResult.get()
         }
 
-        func importFile(_ url: URL) throws -> NoteSnapshot {
+        func importFile(_ url: URL) async throws -> NoteSnapshot {
             importedURLs.append(url)
+            hasEnteredImport = true
+            let entered = importEnteredWaiters
+            importEnteredWaiters.removeAll()
+            for cont in entered {
+                cont.resume()
+            }
+            if suspendImport {
+                await withCheckedContinuation { cont in
+                    importReleaseWaiters.append(cont)
+                }
+            }
             guard !importQueue.isEmpty else {
                 throw NoteStoreError.unreadable
             }
@@ -576,8 +625,30 @@ final class MatchCoordinatorTests: XCTestCase {
     private final class FakeImportPicker: ImportPicker {
         var markdownURLs: [URL?] = []
         var cliURLs: [URL?] = []
+        var suspendCLI = false
         private(set) var chooseMarkdownCount = 0
         private(set) var chooseCLICount = 0
+        private var cliEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var cliReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var hasEnteredCLI = false
+
+        func waitUntilCLIEntered() async {
+            if hasEnteredCLI {
+                return
+            }
+            await withCheckedContinuation { cont in
+                cliEnteredWaiters.append(cont)
+            }
+        }
+
+        func releaseCLI() {
+            suspendCLI = false
+            let waiters = cliReleaseWaiters
+            cliReleaseWaiters.removeAll()
+            for cont in waiters {
+                cont.resume()
+            }
+        }
 
         func chooseMarkdown() async -> URL? {
             chooseMarkdownCount += 1
@@ -586,6 +657,17 @@ final class MatchCoordinatorTests: XCTestCase {
 
         func chooseCLI() async -> URL? {
             chooseCLICount += 1
+            hasEnteredCLI = true
+            let entered = cliEnteredWaiters
+            cliEnteredWaiters.removeAll()
+            for cont in entered {
+                cont.resume()
+            }
+            if suspendCLI {
+                await withCheckedContinuation { cont in
+                    cliReleaseWaiters.append(cont)
+                }
+            }
             return cliURLs.isEmpty ? nil : cliURLs.removeFirst()
         }
     }
@@ -1550,5 +1632,300 @@ final class MatchCoordinatorTests: XCTestCase {
         let postQuitImports = await h2.store.importedURLs
         XCTAssertTrue(postQuitImports.isEmpty, "Import awaiting initial load must not execute after quit")
         XCTAssertEqual(h2.surface.unbindCount, 1)
+    }
+
+    private final class HoldableTestACPChild: ACPChildProcess, @unchecked Sendable {
+        let events: AsyncStream<ACPChildEvent>
+        private let continuation: AsyncStream<ACPChildEvent>.Continuation
+        private let lock = NSLock()
+        private var decoder = ACPFrameDecoder()
+        private var holdNextPrompt = true
+        private var promptHoldEntered = false
+        private var promptHoldReleased = false
+        private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+        private var promptWrites = 0
+        private var cancelWrites = 0
+        private var terminated = false
+
+        init() {
+            let (stream, cont) = AsyncStream<ACPChildEvent>.makeStream()
+            self.events = stream
+            self.continuation = cont
+        }
+
+        var promptWriteCount: Int {
+            lock.withLock { promptWrites }
+        }
+
+        var cancelWriteCount: Int {
+            lock.withLock { cancelWrites }
+        }
+
+        func waitUntilPromptWriteHeld() async {
+            await withCheckedContinuation { cont in
+                let ready: Bool = lock.withLock {
+                    if promptHoldEntered { return true }
+                    enteredWaiters.append(cont)
+                    return false
+                }
+                if ready { cont.resume() }
+            }
+        }
+
+        func releaseHeldPromptWrite() {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                promptHoldReleased = true
+                let list = releaseWaiters
+                releaseWaiters.removeAll()
+                return list
+            }
+            for cont in waiters { cont.resume() }
+        }
+
+        func write(_ data: Data, shouldSend: @escaping @Sendable () -> Bool) async throws {
+            let isPrompt = String(data: data, encoding: .utf8)?.contains("\"session/prompt\"") == true
+            if isPrompt {
+                let shouldHold: Bool = lock.withLock {
+                    guard holdNextPrompt else { return false }
+                    holdNextPrompt = false
+                    promptHoldEntered = true
+                    return true
+                }
+                if shouldHold {
+                    let entered: [CheckedContinuation<Void, Never>] = lock.withLock {
+                        let list = enteredWaiters
+                        enteredWaiters.removeAll()
+                        return list
+                    }
+                    for cont in entered { cont.resume() }
+
+                    await withCheckedContinuation { cont in
+                        let alreadyOpen: Bool = lock.withLock {
+                            if promptHoldReleased { return true }
+                            releaseWaiters.append(cont)
+                            return false
+                        }
+                        if alreadyOpen { cont.resume() }
+                    }
+                }
+            }
+
+            let frames: [ACPFrame] = try lock.withLock {
+                if terminated {
+                    throw MatchTransportError.processFailed
+                }
+                guard shouldSend() else {
+                    throw CancellationError()
+                }
+                let newlyDecoded = (try? decoder.append(data)) ?? []
+                for frame in newlyDecoded {
+                    if case .request(_, let method, _) = frame, method == "session/prompt" {
+                        promptWrites += 1
+                    } else if case .notification(let method, _) = frame, method == "session/cancel" {
+                        cancelWrites += 1
+                    }
+                }
+                return newlyDecoded
+            }
+
+            for frame in frames {
+                guard case .request(let id, let method, _) = frame else { continue }
+                let idStr: String
+                switch id {
+                case .int(let n): idStr = "\(n)"
+                case .string(let s): idStr = "\"\(s)\""
+                }
+                switch method {
+                case "initialize":
+                    continuation.yield(.stdout(Data("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"protocolVersion\":1}}\n".utf8)))
+                case "session/new":
+                    continuation.yield(.stdout(Data("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"sessionId\":\"sess-coord-m1\"}}\n".utf8)))
+                case "session/set_model":
+                    continuation.yield(.stdout(Data("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"modelId\":\"gemini-helium-medium\"}}\n".utf8)))
+                case "session/prompt":
+                    let payload =
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-coord-m1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.95}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    continuation.yield(.stdout(Data(payload.utf8)))
+                default:
+                    break
+                }
+            }
+        }
+
+        func terminate() async {
+            lock.withLock { terminated = true }
+            continuation.finish()
+        }
+    }
+
+    private final class HoldableTestACPChildFactory: ACPChildFactory, @unchecked Sendable {
+        private let lock = NSLock()
+        private var spawnedChildren: [HoldableTestACPChild] = []
+
+        var spawnCount: Int {
+            lock.withLock { spawnedChildren.count }
+        }
+
+        var firstChild: HoldableTestACPChild? {
+            lock.withLock { spawnedChildren.first }
+        }
+
+        func resolveExecutable(preferredPath: String?) -> String? {
+            preferredPath ?? "/usr/local/bin/agy"
+        }
+
+        func spawn(executablePath: String) throws -> ACPChildSpawnResult {
+            let child = HoldableTestACPChild()
+            lock.withLock { spawnedChildren.append(child) }
+            return ACPChildSpawnResult(child: child, workingDirectoryPath: "/tmp/m1-coord-test")
+        }
+    }
+
+    @MainActor
+    func testM1DelayedSleeperPastDeadlineProducesZeroWritesAtFinalDispatch() async throws {
+        let origin = ContinuousClock().now
+        let factory = HoldableTestACPChildFactory()
+        let acpClient = ACPClient(childFactory: factory)
+        let audio = FakeAudioService()
+        let store = FakeNoteStore(initialSnapshot: makeSnapshot(revision: 1, markdown: Self.revision1Markdown))
+        let settings = FakeSettingsStore()
+        let picker = FakeImportPicker()
+        let surface = FakeOverlaySurface()
+        let clock = ControlledMatchClock(start: origin)
+
+        let coordinator = MatchCoordinator(
+            transport: acpClient,
+            audio: audio,
+            store: store,
+            settings: settings,
+            picker: picker,
+            surface: surface,
+            clock: clock
+        )
+
+        coordinator.launch()
+        await waitUntil { await store.currentCallCount == 1 && surface.latestState?.importMessages.isEmpty == false }
+
+        coordinator.send(.start)
+        await waitUntil {
+            surface.latestState?.acpStatus == "agy ready (Helium Medium)"
+        }
+        let child = try XCTUnwrap(factory.firstChild)
+
+        // Emit question at t0 (deadline D = t0 + 3s) and hold child stdin writer before final dispatch.
+        await audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "月面図書館ではどんな工夫をしましたか？", at: origin)),
+            generation: 1
+        )
+        await child.waitUntilPromptWriteHeld()
+        await waitUntil { clock.activeSleeperCount == 1 }
+
+        // Advance coordinator clock past D WITHOUT waking the main-actor sleeper (delayed sleeper).
+        clock.set(origin.advanced(by: .milliseconds(3100)))
+        XCTAssertEqual(clock.activeSleeperCount, 1, "Sleeper must still be suspended before release")
+
+        // Release writer: final dispatch guard checks coordinator clock and fences with zero writes!
+        child.releaseHeldPromptWrite()
+
+        // Wait for local fallback BEFORE the delayed sleeper ever runs.
+        await waitUntil {
+            surface.latestState?.content.display?.source == .local
+        }
+        XCTAssertEqual(child.promptWriteCount, 0, "Zero prompt writes allowed past D even before sleeper runs")
+        XCTAssertEqual(child.cancelWriteCount, 0, "Zero cancel writes for a fenced unsent prompt")
+
+        // Subsequent live question succeeds via agy on the SAME child incarnation.
+        let t1 = origin.advanced(by: .seconds(10))
+        clock.set(t1)
+        await audio.emit(
+            .questionEnd(makeDetectedQuestion(text: "月面図書館ではどんな工夫をしましたか？", at: t1)),
+            generation: 1
+        )
+        await waitUntil {
+            surface.latestState?.content.display?.source == .agy
+                && surface.latestState?.content.display?.id == NoteID(rawValue: "n001")
+        }
+        XCTAssertEqual(factory.spawnCount, 1)
+        XCTAssertEqual(child.promptWriteCount, 1)
+
+        await coordinator.shutdown()
+    }
+
+    @MainActor
+    func testM10SuspendedImportAndChooseCLIPickersAreStrictlySerialized() async throws {
+        let origin = ContinuousClock().now
+        let h = makeHarness(suspendInitialLoad: true, clockStart: origin)
+        h.coordinator.launch()
+        await h.store.waitUntilCurrentEntered()
+
+        let importURL = URL(fileURLWithPath: "/tmp/fictional-m10-import.md")
+        let cliURL1 = URL(fileURLWithPath: "/usr/local/bin/agy")
+        let cliURL2 = URL(fileURLWithPath: "/opt/homebrew/bin/agy")
+        let rev2 = makeSnapshot(revision: 2, markdown: Self.revision2Markdown)
+
+        h.picker.markdownURLs = [importURL]
+        h.picker.cliURLs = [cliURL1, cliURL2]
+        await h.store.enqueueImport(.success(rev2))
+
+        // 1. Start Import while initial store load is suspended: picker returns immediately,
+        // then importTask suspends waiting on initialLoadTask.
+        h.coordinator.send(.importNotes)
+        await waitUntil { h.picker.chooseMarkdownCount == 1 }
+        await Task.yield()
+
+        // Choose CLI during suspended import wait MUST be rejected (serialized), not race with import's defer.
+        h.coordinator.send(.chooseCLI)
+        await Task.yield()
+        XCTAssertEqual(h.picker.chooseCLICount, 0, "Choose CLI must not open while import is awaiting initial load")
+
+        // Release initial store load -> import completes and installs revision 2.
+        await h.store.releaseCurrent()
+        await waitUntil {
+            h.surface.latestState?.importMessages.first?.contains("revision 2") == true
+        }
+        XCTAssertEqual(h.picker.chooseCLICount, 0)
+
+        // 2. Now Choose CLI opens and suspends inside the CLI picker: both Import and a second Choose CLI are rejected.
+        h.picker.suspendCLI = true
+        h.coordinator.send(.chooseCLI)
+        await h.picker.waitUntilCLIEntered()
+        XCTAssertEqual(h.picker.chooseCLICount, 1)
+
+        h.coordinator.send(.importNotes)
+        h.coordinator.send(.chooseCLI)
+        await Task.yield()
+        XCTAssertEqual(h.picker.chooseMarkdownCount, 1, "Import must not open while Choose CLI picker is active")
+        XCTAssertEqual(h.picker.chooseCLICount, 1, "Second Choose CLI must not open while CLI picker is active")
+
+        h.picker.releaseCLI()
+        await waitUntil { h.settings.stored.cliPath == cliURL1.path }
+
+        // 3. Suspend store.importFile after initial load has already settled -> Choose CLI stays blocked until import settles.
+        let rev3 = makeSnapshot(revision: 3, markdown: Self.revision1Markdown)
+        await h.store.setSuspendImport(true)
+        await h.store.enqueueImport(.success(rev3))
+        h.picker.markdownURLs = [importURL]
+
+        h.coordinator.send(.importNotes)
+        await h.store.waitUntilImportEntered()
+        XCTAssertEqual(h.picker.chooseMarkdownCount, 2)
+
+        h.coordinator.send(.chooseCLI)
+        await Task.yield()
+        XCTAssertEqual(h.picker.chooseCLICount, 1, "Choose CLI must not open while store.importFile is suspended")
+
+        await h.store.releaseImport()
+        await waitUntil {
+            h.surface.latestState?.importMessages.first?.contains("revision 3") == true
+        }
+
+        // Once suspended import completes, Choose CLI is admitted again cleanly.
+        h.coordinator.send(.chooseCLI)
+        await waitUntil { h.settings.stored.cliPath == cliURL2.path }
+        XCTAssertEqual(h.picker.chooseCLICount, 2)
+
+        await h.coordinator.shutdown()
     }
 }

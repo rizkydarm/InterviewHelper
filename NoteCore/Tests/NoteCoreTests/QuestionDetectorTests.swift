@@ -784,4 +784,217 @@ final class QuestionDetectorTests: XCTestCase {
             )
         )
     }
+
+    func testM5OutOfOrderFinalsAndDelayedInterveningSilenceRetainBothQuestions() {
+        let origin = ContinuousClock().now
+        let questionA = TranscriptSegment(
+            text: "強みは何ですか？",
+            range: Duration.zero..<Duration.seconds(2)
+        )
+        let questionB = TranscriptSegment(
+            text: "志望動機をお聞かせください。",
+            range: Duration.milliseconds(2700)..<Duration.milliseconds(4500)
+        )
+
+        // Order 1: Final A [0, 2), then Final B [2.7, 4.5), then intervening silence [2.0, 2.7), then B silence [4.5, 5.0).
+        var detector1 = QuestionDetector()
+        var emitted1: [DetectedQuestion] = []
+        if let q = detector1.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(2100))) {
+            emitted1.append(q)
+        }
+        if let q = detector1.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4600))) {
+            emitted1.append(q)
+        }
+        XCTAssertTrue(emitted1.isEmpty)
+
+        let detectedAtA1 = origin.advanced(by: .milliseconds(4700))
+        emitted1.append(
+            contentsOf: detector1.ingestAudioActivityBatch(
+                range: Duration.seconds(2)..<Duration.milliseconds(2700),
+                isSpeechActive: false,
+                observedAt: origin.advanced(by: .milliseconds(2700)),
+                detectedAt: detectedAtA1
+            )
+        )
+        let detectedAtB1 = origin.advanced(by: .seconds(5))
+        emitted1.append(
+            contentsOf: detector1.ingestAudioActivityBatch(
+                range: Duration.milliseconds(4500)..<Duration.seconds(5),
+                isSpeechActive: false,
+                observedAt: origin.advanced(by: .seconds(5)),
+                detectedAt: detectedAtB1
+            )
+        )
+
+        XCTAssertEqual(emitted1.count, 2)
+        XCTAssertEqual(emitted1[0].segment, questionA)
+        XCTAssertEqual(emitted1[0].speechEnd, origin.advanced(by: .seconds(2)))
+        XCTAssertEqual(emitted1[0].detectedEnd, detectedAtA1)
+        XCTAssertEqual(emitted1[1].segment, questionB)
+        XCTAssertEqual(emitted1[1].speechEnd, origin.advanced(by: .milliseconds(4500)))
+        XCTAssertEqual(emitted1[1].detectedEnd, detectedAtB1)
+
+        // Order 2 (reversed finals): Final B [2.7, 4.5), then Final A [0, 2), then silences.
+        var detector2 = QuestionDetector()
+        var emitted2: [DetectedQuestion] = []
+        if let q = detector2.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4600))) {
+            emitted2.append(q)
+        }
+        if let q = detector2.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(4650))) {
+            emitted2.append(q)
+        }
+        XCTAssertTrue(emitted2.isEmpty)
+
+        emitted2.append(
+            contentsOf: detector2.ingestAudioActivityBatch(
+                range: Duration.seconds(2)..<Duration.milliseconds(2700),
+                isSpeechActive: false,
+                observedAt: origin.advanced(by: .milliseconds(2700)),
+                detectedAt: origin.advanced(by: .milliseconds(4700))
+            )
+        )
+        emitted2.append(
+            contentsOf: detector2.ingestAudioActivityBatch(
+                range: Duration.milliseconds(4500)..<Duration.seconds(5),
+                isSpeechActive: false,
+                observedAt: origin.advanced(by: .seconds(5)),
+                detectedAt: origin.advanced(by: .seconds(5))
+            )
+        )
+
+        XCTAssertEqual(emitted2.count, 2)
+        XCTAssertEqual(emitted2.map(\.segment.text), ["強みは何ですか？", "志望動機をお聞かせください。"])
+
+        // Order 3: Speech B + silence B arrive before intervening silence A -> B emits first without falsely qualifying A, then A emits.
+        var detector3 = QuestionDetector()
+        var emitted3: [DetectedQuestion] = []
+        XCTAssertNil(detector3.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(2100))))
+        XCTAssertNil(detector3.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4600))))
+        emitted3.append(
+            contentsOf: detector3.ingestAudioActivityBatch(
+                range: Duration.milliseconds(2700)..<Duration.milliseconds(4500),
+                isSpeechActive: true,
+                observedAt: origin.advanced(by: .milliseconds(4500)),
+                detectedAt: origin.advanced(by: .milliseconds(4650))
+            )
+        )
+        XCTAssertTrue(emitted3.isEmpty)
+
+        emitted3.append(
+            contentsOf: detector3.ingestAudioActivityBatch(
+                range: Duration.milliseconds(4500)..<Duration.seconds(5),
+                isSpeechActive: false,
+                observedAt: origin.advanced(by: .seconds(5)),
+                detectedAt: origin.advanced(by: .seconds(5))
+            )
+        )
+        XCTAssertEqual(emitted3.count, 1)
+        XCTAssertEqual(emitted3[0].segment, questionB)
+
+        emitted3.append(
+            contentsOf: detector3.ingestAudioActivityBatch(
+                range: Duration.seconds(2)..<Duration.milliseconds(2700),
+                isSpeechActive: false,
+                observedAt: origin.advanced(by: .milliseconds(2700)),
+                detectedAt: origin.advanced(by: .milliseconds(5100))
+            )
+        )
+        XCTAssertEqual(emitted3.count, 2)
+        XCTAssertEqual(emitted3[1].segment, questionA)
+        XCTAssertEqual(emitted3[1].speechEnd, origin.advanced(by: .seconds(2)))
+    }
+
+    func testM5FiftyMillisecondOverlapRespectsCompletedStatementAndDurationGuards() {
+        let origin = ContinuousClock().now
+
+        // 1. 50ms overlap after a completed statement MUST NOT merge the statement into the question.
+        var detectorStatement = QuestionDetector()
+        var eventsStatement: [DetectedQuestion] = []
+        let statement = TranscriptSegment(
+            text: "ありがとうございます。",
+            range: Duration.zero..<Duration.seconds(1)
+        )
+        let questionAfterStatement = TranscriptSegment(
+            text: "強みは何ですか？",
+            range: Duration.milliseconds(950)..<Duration.seconds(3)
+        )
+        if let q = detectorStatement.ingestFinal(statement, at: origin.advanced(by: .milliseconds(1050))) {
+            eventsStatement.append(q)
+        }
+        if let q = detectorStatement.ingestFinal(questionAfterStatement, at: origin.advanced(by: .milliseconds(3050))) {
+            eventsStatement.append(q)
+        }
+        eventsStatement.append(
+            contentsOf: detectorStatement.ingestAudioActivityBatch(
+                range: Duration.seconds(3)..<Duration.milliseconds(3500),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(3500))
+            )
+        )
+        XCTAssertEqual(eventsStatement.count, 1)
+        XCTAssertEqual(eventsStatement[0].segment, questionAfterStatement)
+        XCTAssertEqual(eventsStatement[0].segment.text, "強みは何ですか？")
+
+        // 2. 50ms overlap exceeding maxUtteranceDuration MUST NOT merge the stale unfinished fragment.
+        var detectorDuration = QuestionDetector(
+            configuration: QuestionDetector.Configuration(
+                silenceThreshold: .milliseconds(500),
+                maxMergeGap: .seconds(2),
+                maxUtteranceDuration: .seconds(4)
+            )
+        )
+        var eventsDuration: [DetectedQuestion] = []
+        let staleFragment = TranscriptSegment(
+            text: "えーと前の話題について、",
+            range: Duration.zero..<Duration.seconds(3)
+        )
+        let questionAfterFragment = TranscriptSegment(
+            text: "どんな工夫をしましたか？",
+            range: Duration.milliseconds(2950)..<Duration.seconds(5)
+        )
+        if let q = detectorDuration.ingestFinal(staleFragment, at: origin.advanced(by: .milliseconds(3050))) {
+            eventsDuration.append(q)
+        }
+        if let q = detectorDuration.ingestFinal(questionAfterFragment, at: origin.advanced(by: .milliseconds(5050))) {
+            eventsDuration.append(q)
+        }
+        eventsDuration.append(
+            contentsOf: detectorDuration.ingestAudioActivityBatch(
+                range: Duration.seconds(5)..<Duration.milliseconds(5500),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(5500))
+            )
+        )
+        XCTAssertEqual(eventsDuration.count, 1)
+        XCTAssertEqual(eventsDuration[0].segment, questionAfterFragment)
+        XCTAssertEqual(eventsDuration[0].segment.text, "どんな工夫をしましたか？")
+
+        // 3. 50ms overlap on a genuine unfinished continuation WITHIN maxUtteranceDuration still merges cleanly.
+        var detectorValid = QuestionDetector()
+        var eventsValid: [DetectedQuestion] = []
+        let clause1 = TranscriptSegment(
+            text: "月面図書館のプロジェクトで、",
+            range: Duration.zero..<Duration.milliseconds(1500)
+        )
+        let clause2 = TranscriptSegment(
+            text: "どんな工夫をしましたか？",
+            range: Duration.milliseconds(1450)..<Duration.seconds(3)
+        )
+        if let q = detectorValid.ingestFinal(clause1, at: origin.advanced(by: .milliseconds(1550))) {
+            eventsValid.append(q)
+        }
+        if let q = detectorValid.ingestFinal(clause2, at: origin.advanced(by: .milliseconds(3050))) {
+            eventsValid.append(q)
+        }
+        eventsValid.append(
+            contentsOf: detectorValid.ingestAudioActivityBatch(
+                range: Duration.seconds(3)..<Duration.milliseconds(3500),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(3500))
+            )
+        )
+        XCTAssertEqual(eventsValid.count, 1)
+        XCTAssertEqual(eventsValid[0].segment.text, "月面図書館のプロジェクトで、どんな工夫をしましたか？")
+        XCTAssertEqual(eventsValid[0].segment.range, Duration.zero..<Duration.seconds(3))
+    }
 }
