@@ -2,6 +2,8 @@ import AppKit
 
 @MainActor
 final class OverlayPanel: NSPanel {
+    var onVisibilityChange: ((Bool) -> Void)?
+
     init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -11,7 +13,11 @@ final class OverlayPanel: NSPanel {
         )
 
         isFloatingPanel = true
-        level = .floating
+        // .statusBar sits above normal windows and Zoom's own .floating
+        // controls/thumbnails in both windowed and native full-screen Spaces,
+        // while staying below .popUpMenu (so MenuBarExtra/system menus appear
+        // above the overlay) and below .screenSaver.
+        level = .statusBar
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         isMovable = true
@@ -20,7 +26,7 @@ final class OverlayPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     }
 
     override var canBecomeKey: Bool {
@@ -29,5 +35,30 @@ final class OverlayPanel: NSPanel {
 
     override var canBecomeMain: Bool {
         false
+    }
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        super.order(place, relativeTo: otherWin)
+        onVisibilityChange?(isVisible)
+    }
+
+    override func orderFront(_ sender: Any?) {
+        super.orderFront(sender)
+        onVisibilityChange?(isVisible)
+    }
+
+    override func orderFrontRegardless() {
+        super.orderFrontRegardless()
+        onVisibilityChange?(isVisible)
+    }
+
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        onVisibilityChange?(isVisible)
+    }
+
+    override func close() {
+        super.close()
+        onVisibilityChange?(isVisible)
     }
 }

@@ -72,6 +72,8 @@ struct OverlayView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
         }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .gesture(WindowDragGesture())
         .accessibilityElement(children: .contain)
     }
 }
