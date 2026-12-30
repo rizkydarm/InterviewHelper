@@ -2,10 +2,40 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class OverlayPanelController {
+final class OverlayPanelController: NSObject, NSWindowDelegate {
     private var panel: OverlayPanel?
-    private var hostingView: NSHostingView<OverlayView>?
+    private var hostingView: OverlayHostingView?
     private var hasInitialPlacement = false
+    private var lastReportedVisibility = false
+
+    var onVisibilityChange: ((Bool) -> Void)?
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleApplicationVisibilityChanged(_:)),
+            name: NSApplication.didHideNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleApplicationVisibilityChanged(_:)),
+            name: NSApplication.didUnhideNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     var isVisible: Bool {
         panel?.isVisible ?? false
@@ -25,10 +55,12 @@ final class OverlayPanelController {
         }
 
         panel.orderFrontRegardless()
+        syncVisibility()
     }
 
     func hide() {
         panel?.orderOut(nil)
+        syncVisibility()
     }
 
     func update(display: DisplayB, textSize: OverlayTextSize) {
@@ -42,6 +74,14 @@ final class OverlayPanelController {
         )
     }
 
+    func windowWillClose(_ notification: Notification) {
+        reportVisibility(false)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        syncVisibility()
+    }
+
     private func ensurePanel(display: DisplayB, textSize: OverlayTextSize) -> OverlayPanel {
         if let panel {
             return panel
@@ -49,10 +89,14 @@ final class OverlayPanelController {
 
         let initialRect = NSRect(x: 0, y: 0, width: textSize.panelWidth, height: 180)
         let panel = OverlayPanel(contentRect: initialRect)
-        let hostingView = NSHostingView(
+        let hostingView = OverlayHostingView(
             rootView: OverlayView(display: display, textSize: textSize)
         )
         panel.contentView = hostingView
+        panel.delegate = self
+        panel.onVisibilityChange = { [weak self] isVisible in
+            self?.reportVisibility(isVisible)
+        }
 
         self.panel = panel
         self.hostingView = hostingView
@@ -84,7 +128,8 @@ final class OverlayPanelController {
                 width: targetSize.width,
                 height: targetSize.height
             )
-            panel.setFrame(updatedFrame, display: true)
+            let clamped = clampedFrame(for: updatedFrame, preferredScreen: panel.screen)
+            panel.setFrame(clamped, display: panel.isVisible)
         } else {
             panel.setContentSize(targetSize)
         }
@@ -92,12 +137,99 @@ final class OverlayPanelController {
 
     private func positionInitially(_ panel: OverlayPanel) {
         let size = panel.frame.size
-        if let visibleFrame = NSScreen.main?.visibleFrame {
-            let originX = visibleFrame.midX - (size.width / 2)
-            let originY = visibleFrame.maxY - size.height - 24
-            panel.setFrameOrigin(NSPoint(x: originX.rounded(), y: originY.rounded()))
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let visibleFrame = screen.visibleFrame
+            let proposedFrame = NSRect(
+                x: (visibleFrame.midX - (size.width / 2)).rounded(),
+                y: (visibleFrame.maxY - size.height - 24).rounded(),
+                width: size.width,
+                height: size.height
+            )
+            let clamped = clampedFrame(for: proposedFrame, within: visibleFrame)
+            panel.setFrameOrigin(clamped.origin)
         } else {
             panel.setFrameOrigin(NSPoint(x: 200, y: 600))
         }
+    }
+
+    @objc private func handleScreenParametersChanged(_ notification: Notification) {
+        guard let panel, hasInitialPlacement else {
+            return
+        }
+        let clamped = clampedFrame(for: panel.frame, preferredScreen: panel.screen)
+        if clamped != panel.frame {
+            panel.setFrame(clamped, display: panel.isVisible)
+        }
+    }
+
+    @objc private func handleApplicationVisibilityChanged(_ notification: Notification) {
+        syncVisibility()
+    }
+
+    private func syncVisibility() {
+        reportVisibility(isVisible)
+    }
+
+    private func reportVisibility(_ isVisible: Bool) {
+        guard lastReportedVisibility != isVisible else {
+            return
+        }
+        lastReportedVisibility = isVisible
+        onVisibilityChange?(isVisible)
+    }
+
+    private func clampedFrame(for frame: NSRect, preferredScreen: NSScreen?) -> NSRect {
+        guard let screen = targetScreen(for: frame, preferredScreen: preferredScreen) else {
+            return frame
+        }
+        return clampedFrame(for: frame, within: screen.visibleFrame)
+    }
+
+    private func targetScreen(for frame: NSRect, preferredScreen: NSScreen?) -> NSScreen? {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            return preferredScreen ?? NSScreen.main
+        }
+
+        var bestScreen: NSScreen?
+        var bestIntersectionArea: CGFloat = 0
+
+        for screen in screens {
+            let intersection = frame.intersection(screen.visibleFrame)
+            if !intersection.isNull {
+                let area = intersection.width * intersection.height
+                if area > bestIntersectionArea {
+                    bestIntersectionArea = area
+                    bestScreen = screen
+                }
+            }
+        }
+
+        if let bestScreen {
+            return bestScreen
+        }
+
+        if let preferredScreen, screens.contains(preferredScreen) {
+            return preferredScreen
+        }
+
+        return NSScreen.main ?? screens.first
+    }
+
+    private func clampedFrame(for frame: NSRect, within visibleFrame: NSRect) -> NSRect {
+        let minX = visibleFrame.minX
+        let maxX = max(minX, visibleFrame.maxX - frame.width)
+        let clampedX = min(max(frame.origin.x, minX), maxX)
+
+        let minY = visibleFrame.minY
+        let maxY = max(minY, visibleFrame.maxY - frame.height)
+        let clampedY = min(max(frame.origin.y, minY), maxY)
+
+        return NSRect(
+            x: clampedX.rounded(),
+            y: clampedY.rounded(),
+            width: frame.width,
+            height: frame.height
+        )
     }
 }

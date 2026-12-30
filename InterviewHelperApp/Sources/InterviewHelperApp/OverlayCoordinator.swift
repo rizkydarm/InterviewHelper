@@ -27,6 +27,13 @@ final class OverlayCoordinator {
 
     init(panelController: OverlayPanelController) {
         self.panelController = panelController
+        self.isPanelVisible = panelController.isVisible
+        self.panelController.onVisibilityChange = { [weak self] isVisible in
+            guard let self, self.isPanelVisible != isVisible else {
+                return
+            }
+            self.isPanelVisible = isVisible
+        }
     }
 
     var display: DisplayB {
@@ -34,6 +41,7 @@ final class OverlayCoordinator {
     }
 
     func toggleOverlay() {
+        syncPanelVisibility()
         if isPanelVisible {
             hideOverlay()
         } else {
@@ -43,12 +51,12 @@ final class OverlayCoordinator {
 
     func showOverlay() {
         panelController.show(display: display, textSize: textSize)
-        isPanelVisible = true
+        syncPanelVisibility()
     }
 
     func hideOverlay() {
         panelController.hide()
-        isPanelVisible = false
+        syncPanelVisibility()
     }
 
     func toggleTranscriptVisibility() {
@@ -75,5 +83,12 @@ final class OverlayCoordinator {
 
     private func refreshPanel() {
         panelController.update(display: display, textSize: textSize)
+    }
+
+    private func syncPanelVisibility() {
+        let actualVisibility = panelController.isVisible
+        if isPanelVisible != actualVisibility {
+            isPanelVisible = actualVisibility
+        }
     }
 }

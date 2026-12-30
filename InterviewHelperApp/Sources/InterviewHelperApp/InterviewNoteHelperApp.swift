@@ -8,5 +8,6 @@ struct InterviewNoteHelperApp: App {
         MenuBarExtra("InterviewNoteHelper", systemImage: "text.quote") {
             OverlayMenuContent(coordinator: appDelegate.coordinator)
         }
+        .menuBarExtraStyle(.menu)
     }
 }
