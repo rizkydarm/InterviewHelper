@@ -913,7 +913,8 @@ final class HeliumContractTests: XCTestCase {
         XCTAssertEqual(lines.count, 7, "Hostile question must not inject extra lines into prompt")
 
         let jsonLine = lines[6]
-        XCTAssertFalse(jsonLine.contains("\\/"), "Contract forbids slash escaping")
+        XCTAssertFalse(jsonLine.contains("\\/スラッシュ"), "Contract forbids slash escaping")
+        XCTAssertTrue(jsonLine.contains("/スラッシュ"), "Bare slash must remain unescaped")
 
         let data = try XCTUnwrap(jsonLine.data(using: .utf8))
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
