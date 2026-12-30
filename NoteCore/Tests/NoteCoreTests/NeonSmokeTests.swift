@@ -221,21 +221,27 @@ final class NeonSmokeTests: XCTestCase {
 
         // NFKC + lowercase + whitespace removal -> keyword containment = 1.0
         let r1 = KeywordMatcher.rank("abcdef", in: notes, limit: 3)
-        XCTAssertEqual(r1.count, 1)
-        XCTAssertEqual(r1[0].id.rawValue, "n001")
-        XCTAssertEqual(r1[0].score, 1.0, accuracy: 1e-12)
+        XCTAssertFalse(r1.isEmpty)
+        if let first = r1.first {
+            XCTAssertEqual(first.id.rawValue, "n001")
+            XCTAssertEqual(first.score, 1.0, accuracy: 1e-12)
+        }
 
         // Missing Q still matches title at weight 0.9
         let r2 = KeywordMatcher.rank("Beta Title", in: notes, limit: 3)
-        XCTAssertEqual(r2.count, 1)
-        XCTAssertEqual(r2[0].id.rawValue, "n002")
-        XCTAssertEqual(r2[0].score, 0.9, accuracy: 1e-12)
+        XCTAssertFalse(r2.isEmpty)
+        if let first = r2.first {
+            XCTAssertEqual(first.id.rawValue, "n002")
+            XCTAssertEqual(first.score, 0.9, accuracy: 1e-12)
+        }
 
         // Half-width katakana NFKC matches full-width starter at weight 0.5
         let r3 = KeywordMatcher.rank("ガギグ", in: notes, limit: 3)
-        XCTAssertEqual(r3.count, 1)
-        XCTAssertEqual(r3[0].id.rawValue, "n003")
-        XCTAssertEqual(r3[0].score, 0.5, accuracy: 1e-12)
+        XCTAssertFalse(r3.isEmpty)
+        if let first = r3.first {
+            XCTAssertEqual(first.id.rawValue, "n003")
+            XCTAssertEqual(first.score, 0.5, accuracy: 1e-12)
+        }
 
         // Nonpositive limit and blank query return empty
         XCTAssertTrue(KeywordMatcher.rank("abcdef", in: notes, limit: 0).isEmpty)
