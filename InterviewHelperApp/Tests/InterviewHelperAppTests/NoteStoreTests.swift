@@ -373,6 +373,7 @@ final class NoteStoreTests: XCTestCase {
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
             let msg = String(cString: sqlite3_errmsg(handle))
             XCTFail("SQL failed: \(msg)")
+            return
         }
     }
 
