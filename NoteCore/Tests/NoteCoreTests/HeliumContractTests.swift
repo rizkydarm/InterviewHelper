@@ -910,9 +910,9 @@ final class HeliumContractTests: XCTestCase {
         let prompt = MatchPromptBuilder.build(transcript: "テスト\"\\/\t発話", questions: [entry])
 
         let lines = prompt.components(separatedBy: "\n")
-        XCTAssertEqual(lines.count, 8, "Hostile question must not inject extra lines into prompt")
+        XCTAssertEqual(lines.count, 7, "Hostile question must not inject extra lines into prompt")
 
-        let jsonLine = lines[7]
+        let jsonLine = lines[6]
         XCTAssertFalse(jsonLine.contains("\\/"), "Contract forbids slash escaping")
 
         let data = try XCTUnwrap(jsonLine.data(using: .utf8))
@@ -1073,8 +1073,8 @@ final class HeliumContractTests: XCTestCase {
         let prompt = MatchPromptBuilder.build(transcript: transcript, questions: [entry])
 
         let lines = prompt.components(separatedBy: "\n")
-        XCTAssertEqual(lines.count, 8)
+        XCTAssertEqual(lines.count, 7)
         let expectedJSON = "{\"transcript\":\"文字{{INPUT}}発話\",\"questions\":[{\"id\":\"n001\",\"question\":\"質問ですか？\"}]}"
-        XCTAssertEqual(lines[7], expectedJSON)
+        XCTAssertEqual(lines[6], expectedJSON)
     }
 }
