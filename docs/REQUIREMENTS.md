@@ -48,8 +48,12 @@ interview: overlay yang akurat tapi menyita perhatian tetap merugikan.
    ChatGPT Plus user berakhir Jan 2027, tidak dilanjutkan).
 3. Fallback wajib: pencarian keyword lokal + pencarian manual via
    hotkey, untuk saat agy lambat/offline/kuota habis.
-4. Koneksi agy: headless per pertanyaan vs sesi persisten (ACP)
-   diputuskan dari benchmark Fase 0, bukan asumsi.
+4. Koneksi agy: **sesi persisten ACP** (diputuskan user 2026-12-30
+   dari benchmark P0-03, docs/BENCHMARK-P003.md). Headless gugur
+   (p95 11,22 dtk). ACP median 2,1–2,4 dtk tetapi p95 gagal gate
+   di 30/100 catatan karena outlier ekor; user menerima ACP dengan
+   fallback lokal wajib di deadline 3 detik (hasil ACP telat
+   dibuang). Keputusan full-agy tetap berdiri.
 5. Catatan: user upload **satu file .md** berisi semua pertanyaan ke
    app. Bukan sinkronisasi Notion di MVP.
 6. Audio: **audio sistem saja** (suara pewawancara dari Zoom),
