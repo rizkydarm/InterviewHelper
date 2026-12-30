@@ -45,6 +45,16 @@ body so authorship stays auditable in history.
   data and secrets are forbidden. Add `blocker` when dependent work
   cannot proceed, `needs-user-decision` when only the user can
   unblock, `mac-verify` when proof must come from the user's Mac.
+- Bug-finding ownership: the Tester/QA role (DeepSeek; Helium while
+  DeepSeek is unavailable) owns dedicated bug hunting — adversarial
+  tests, edge cases, independent review of other agents' work.
+  Astra finds architecture/contract defects in final review, Sol
+  finds plan/sequencing/evidence defects in triage, and every
+  implementer (Neon, Helium) must report defects it notices outside
+  its own task instead of silently fixing or ignoring them. Worker
+  agents have no GitHub access: they report findings with evidence
+  in their task summary, and Muse verifies and files the issue.
+  A finding without reproduction evidence is not filed.
 - Decisions that change locked requirements are recorded in
   docs/REQUIREMENTS.md, not only in issue comments.
 
