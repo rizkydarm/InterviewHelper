@@ -201,7 +201,7 @@ actor SystemAudioService: InterviewAudioService {
         )
 
         let runTask = Task { [weak self] in
-            await self?.runSession(
+            _ = await self?.runSession(
                 generation: generation,
                 sink: sink,
                 priorTeardown: priorTeardown

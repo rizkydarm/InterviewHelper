@@ -55,13 +55,13 @@ final class OverlayCoordinator: OverlaySurface {
     init(
         panelController: OverlayPanelController,
         hotkeys: any HotkeyService,
-        searchController: ManualSearchController = ManualSearchController(),
+        searchController: ManualSearchController? = nil,
         initialState: OverlayState = OverlayFixture.initialState(),
         fixtureNotes: [Note] = OverlayFixture.sampleNotes
     ) {
         self.panelController = panelController
         self.hotkeys = hotkeys
-        self.searchController = searchController
+        self.searchController = searchController ?? ManualSearchController()
         self.state = initialState
         self.fixtureNotes = fixtureNotes
 
