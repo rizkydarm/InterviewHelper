@@ -9,6 +9,7 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
     private var lastReportedVisibility = false
 
     var onVisibilityChange: ((Bool) -> Void)?
+    var onAction: ((OverlayAction) -> Void)?
 
     override init() {
         super.init()
@@ -41,10 +42,21 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         panel?.isVisible ?? false
     }
 
+    var panelFrame: NSRect? {
+        panel?.frame
+    }
+
     func show(display: DisplayB, textSize: OverlayTextSize) {
-        let panel = ensurePanel(display: display, textSize: textSize)
+        show(
+            content: .selected(display, fullAnswer: nil, expanded: false),
+            textSize: textSize
+        )
+    }
+
+    func show(content: OverlayContent, textSize: OverlayTextSize) {
+        let panel = ensurePanel(content: content, textSize: textSize)
         updateContent(
-            display: display,
+            content: content,
             textSize: textSize,
             preserveTopLeft: hasInitialPlacement
         )
@@ -64,11 +76,18 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
     }
 
     func update(display: DisplayB, textSize: OverlayTextSize) {
+        update(
+            content: .selected(display, fullAnswer: nil, expanded: false),
+            textSize: textSize
+        )
+    }
+
+    func update(content: OverlayContent, textSize: OverlayTextSize) {
         guard panel != nil else {
             return
         }
         updateContent(
-            display: display,
+            content: content,
             textSize: textSize,
             preserveTopLeft: hasInitialPlacement
         )
@@ -82,15 +101,19 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         syncVisibility()
     }
 
-    private func ensurePanel(display: DisplayB, textSize: OverlayTextSize) -> OverlayPanel {
+    private func ensurePanel(content: OverlayContent, textSize: OverlayTextSize) -> OverlayPanel {
         if let panel {
             return panel
         }
 
         let initialRect = NSRect(x: 0, y: 0, width: textSize.panelWidth, height: 180)
         let panel = OverlayPanel(contentRect: initialRect)
+        // Restrict dragging to the explicit non-interactive WindowDragGesture
+        // region in OverlayView so candidate and search buttons receive clicks (issue #24).
+        panel.isMovableByWindowBackground = false
+
         let hostingView = OverlayHostingView(
-            rootView: OverlayView(display: display, textSize: textSize)
+            rootView: makeRootView(content: content, textSize: textSize)
         )
         panel.contentView = hostingView
         panel.delegate = self
@@ -103,8 +126,18 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         return panel
     }
 
+    private func makeRootView(content: OverlayContent, textSize: OverlayTextSize) -> OverlayView {
+        OverlayView(
+            content: content,
+            textSize: textSize,
+            onAction: { [weak self] action in
+                self?.onAction?(action)
+            }
+        )
+    }
+
     private func updateContent(
-        display: DisplayB,
+        content: OverlayContent,
         textSize: OverlayTextSize,
         preserveTopLeft: Bool
     ) {
@@ -112,12 +145,12 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
             return
         }
 
-        hostingView.rootView = OverlayView(display: display, textSize: textSize)
+        hostingView.rootView = makeRootView(content: content, textSize: textSize)
         hostingView.layoutSubtreeIfNeeded()
 
         let fittingSize = hostingView.fittingSize
         let targetWidth = max(textSize.panelWidth, fittingSize.width)
-        let targetHeight = min(max(fittingSize.height, 72), 520)
+        let targetHeight = min(max(fittingSize.height, 84), 560)
         let targetSize = NSSize(width: targetWidth.rounded(), height: targetHeight.rounded())
 
         if preserveTopLeft {
