@@ -936,21 +936,27 @@ final class HeliumContractTests: XCTestCase {
             "  \n{\"matched_id\":\"n017\",\"alternatives\":[\"n021\",\"n001\"],\"confidence\":0.88}\t ",
             allowedIDs: allowed
         )
-        XCTAssertEqual(r1, MatchSelection(matchedID: n17, alternatives: [n21, n1], confidence: 0.88))
+        XCTAssertEqual(r1.matchedID, n17)
+        XCTAssertEqual(r1.alternatives, [n21, n1])
+        XCTAssertEqual(r1.confidence, 0.88, accuracy: 0.000001)
 
         // Different key order and 0 alternatives and boundary confidence 0
         let r2 = try MatchResponseParser.parse(
             "{\"confidence\":0,\"alternatives\":[],\"matched_id\":\"n001\"}",
             allowedIDs: allowed
         )
-        XCTAssertEqual(r2, MatchSelection(matchedID: n1, alternatives: [], confidence: 0.0))
+        XCTAssertEqual(r2.matchedID, n1)
+        XCTAssertEqual(r2.alternatives, [])
+        XCTAssertEqual(r2.confidence, 0.0, accuracy: 0.000001)
 
         // 1 alternative and boundary confidence 1
         let r3 = try MatchResponseParser.parse(
             "{\"matched_id\":\"n021\",\"alternatives\":[\"n017\"],\"confidence\":1.0}",
             allowedIDs: allowed
         )
-        XCTAssertEqual(r3, MatchSelection(matchedID: n21, alternatives: [n17], confidence: 1.0))
+        XCTAssertEqual(r3.matchedID, n21)
+        XCTAssertEqual(r3.alternatives, [n17])
+        XCTAssertEqual(r3.confidence, 1.0, accuracy: 0.000001)
     }
 
     func testResponseParserRejectsInvalidJSON() throws {
