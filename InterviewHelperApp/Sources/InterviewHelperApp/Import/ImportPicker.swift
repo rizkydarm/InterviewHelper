@@ -2,6 +2,15 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
+enum MarkdownFileAdmission {
+    static func isAllowedMarkdownURL(_ url: URL) -> Bool {
+        guard url.isFileURL else {
+            return false
+        }
+        return url.pathExtension.lowercased() == "md"
+    }
+}
+
 @MainActor
 protocol ImportPicker: AnyObject {
     func chooseMarkdown() async -> URL?
@@ -23,7 +32,11 @@ final class AppImportPicker: ImportPicker {
         panel.resolvesAliases = true
         panel.allowedContentTypes = markdownContentTypes()
 
-        return await presentPanel(panel)
+        guard let selected = await presentPanel(panel),
+              MarkdownFileAdmission.isAllowedMarkdownURL(selected) else {
+            return nil
+        }
+        return selected
     }
 
     func chooseCLI() async -> URL? {
@@ -47,20 +60,19 @@ final class AppImportPicker: ImportPicker {
                 continuation.resume(returning: modalResponse)
             }
         }
-        guard response == .OK else {
+        guard response == .OK, panel.urls.count == 1, let url = panel.urls.first else {
             return nil
         }
-        return panel.url
+        return url
     }
 
     private func markdownContentTypes() -> [UTType] {
-        var types: [UTType] = []
         if let markdown = UTType(filenameExtension: "md") {
-            types.append(markdown)
+            return [markdown]
         }
-        if !types.contains(.plainText) {
-            types.append(.plainText)
+        if let fallback = UTType(tag: "md", tagClass: .filenameExtension, conformingTo: .plainText) {
+            return [fallback]
         }
-        return types
+        return []
     }
 }

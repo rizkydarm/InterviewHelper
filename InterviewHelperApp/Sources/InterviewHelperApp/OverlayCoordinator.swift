@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import NoteCore
 import Observation
@@ -7,6 +8,7 @@ import Observation
 final class OverlayCoordinator: OverlaySurface {
     private(set) var isPanelVisible: Bool = false
     private(set) var state: OverlayState
+    private(set) var displayedContent: OverlayContent
     private(set) var hotkeyErrors: [HotkeyError] = []
     private(set) var isBound: Bool = false
 
@@ -27,6 +29,12 @@ final class OverlayCoordinator: OverlaySurface {
 
     @ObservationIgnored
     private var searchVersion: UInt64 = 0
+
+    @ObservationIgnored
+    private var hasAcknowledgedRecordingScope = false
+
+    @ObservationIgnored
+    private var wasSearchActive = false
 
     convenience init() {
         self.init(
@@ -63,6 +71,7 @@ final class OverlayCoordinator: OverlaySurface {
         self.hotkeys = hotkeys
         self.searchController = searchController ?? ManualSearchController()
         self.state = initialState
+        self.displayedContent = initialState.content
         self.fixtureNotes = fixtureNotes
 
         self.panelController.onVisibilityChange = { [weak self] isVisible in
@@ -108,6 +117,65 @@ final class OverlayCoordinator: OverlaySurface {
         state.content.display?.id
     }
 
+    var audioStatus: String? {
+        state.audioStatus
+    }
+
+    var acpStatus: String? {
+        state.acpStatus
+    }
+
+    var importMessages: [String] {
+        state.importMessages
+    }
+
+    var isNoHit: Bool {
+        if case .empty(_, let noHit) = state.content {
+            return noHit
+        }
+        return false
+    }
+
+    var recordingScopeExplanation: String {
+        AudioPermission.systemAudio.prePromptExplanation
+    }
+
+    var audioRecoveryGuidance: String? {
+        OverlayView.audioRecoveryGuidance(for: state.audioStatus)
+    }
+
+    var permissionRecoveryURL: URL? {
+        OverlayView.permissionSettingsURL(for: state.audioStatus)
+    }
+
+    func requestStartWithRecordingDisclosure() {
+        guard !state.isRunning else {
+            return
+        }
+        if !hasAcknowledgedRecordingScope {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "System Audio Recording Scope"
+            alert.informativeText = recordingScopeExplanation
+            alert.addButton(withTitle: "Start Interview Mode")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            let response = alert.runModal()
+            guard response == .alertFirstButtonReturn else {
+                return
+            }
+            hasAcknowledgedRecordingScope = true
+        }
+        send(.start)
+    }
+
+    func openPermissionSettings() {
+        guard let url = permissionRecoveryURL else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     var display: DisplayB {
         if let current = state.content.display {
             return current
@@ -138,8 +206,42 @@ final class OverlayCoordinator: OverlaySurface {
     }
 
     func render(_ state: OverlayState) {
+        let previousState = self.state
+        let isSearchActive = state.search != nil
         self.state = state
-        panelController.update(content: state.content, textSize: state.textSize)
+
+        if !wasSearchActive && isSearchActive {
+            // Search just opened: keep the currently visible panel frozen behind search.
+            wasSearchActive = true
+            displayedContent = previousState.content
+        } else if wasSearchActive && isSearchActive {
+            // Search remains active: keep the visible panel frozen behind search.
+            displayedContent = previousState.content
+        } else if wasSearchActive && !isSearchActive {
+            // Search dismissed: always render the incoming state so resets
+            // (Stop, revoke, note replacement) cannot be overwritten by buffered state.
+            wasSearchActive = false
+            displayedContent = state.content
+            panelController.update(
+                content: state.content,
+                textSize: state.textSize,
+                isRunning: state.isRunning,
+                audioStatus: state.audioStatus,
+                acpStatus: state.acpStatus,
+                importMessages: state.importMessages
+            )
+        } else {
+            displayedContent = state.content
+            panelController.update(
+                content: state.content,
+                textSize: state.textSize,
+                isRunning: state.isRunning,
+                audioStatus: state.audioStatus,
+                acpStatus: state.acpStatus,
+                importMessages: state.importMessages
+            )
+        }
+
         searchController.update(
             search: state.search,
             textSize: state.textSize,
@@ -148,7 +250,14 @@ final class OverlayCoordinator: OverlaySurface {
     }
 
     func showOverlay() {
-        panelController.show(content: state.content, textSize: state.textSize)
+        panelController.show(
+            content: displayedContent,
+            textSize: state.textSize,
+            isRunning: state.isRunning,
+            audioStatus: state.audioStatus,
+            acpStatus: state.acpStatus,
+            importMessages: state.importMessages
+        )
         syncPanelVisibility()
     }
 
@@ -231,7 +340,12 @@ final class OverlayCoordinator: OverlaySurface {
             let results = OverlayState.rankCandidates(query: query, in: fixtureNotes, limit: 10)
             let search = SearchState(version: searchVersion, query: query, results: results)
             render(copyState(search: .some(search)))
-        case .chooseResult(_, let id):
+        case .chooseResult(let version, let id):
+            guard let activeSearch = state.search,
+                  version == activeSearch.version,
+                  activeSearch.results.contains(where: { $0.id == id }) else {
+                return
+            }
             if let nextContent = contentSelecting(
                 id: id,
                 source: .manual,

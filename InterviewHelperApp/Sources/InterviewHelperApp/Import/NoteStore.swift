@@ -56,8 +56,8 @@ enum NoteStoreError: Error, Sendable, Equatable {
 }
 
 protocol NoteStore: Actor {
-    func current() throws -> NoteSnapshot
-    func importFile(_ url: URL) throws -> NoteSnapshot
+    func current() async throws -> NoteSnapshot
+    func importFile(_ url: URL) async throws -> NoteSnapshot
 }
 
 enum ImportDisclosure {

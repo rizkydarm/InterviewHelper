@@ -3,9 +3,14 @@ import NoteCore
 import SQLite3
 
 actor SQLiteNoteStore: NoteStore {
-    private static let schemaVersion: Int32 = 1
+    typealias PermissionSetter = @Sendable (URL, Int16) throws -> Void
+
+    private static let schemaVersion: Int32 = 2
     private static let databaseFileName = "notes.sqlite3"
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private static let directoryMode: Int16 = 0o700
+    private static let fileMode: Int16 = 0o600
+    private static let sidecarSuffixes = ["", "-journal", "-wal", "-shm"]
 
     private struct StoredNoteRow {
         let ordinal: Int
@@ -14,15 +19,27 @@ actor SQLiteNoteStore: NoteStore {
         let body: String
     }
 
+    private struct StoredMeta {
+        let revision: UInt64
+        let emptyTitleCount: Int
+        let noteCount: Int
+        let diagnosticCount: Int
+    }
+
     private let directoryURL: URL
     private let databaseURL: URL
+    private let permissionSetter: PermissionSetter
     private var db: OpaquePointer?
     private var cachedSnapshot: NoteSnapshot?
 
-    init(directory: URL? = nil) {
+    init(
+        directory: URL? = nil,
+        permissionSetter: PermissionSetter? = nil
+    ) {
         let resolvedDirectory = directory ?? Self.defaultDirectoryURL()
         self.directoryURL = resolvedDirectory
         self.databaseURL = resolvedDirectory.appendingPathComponent(Self.databaseFileName, isDirectory: false)
+        self.permissionSetter = permissionSetter ?? Self.defaultSetPermissions
     }
 
     deinit {
@@ -37,6 +54,15 @@ actor SQLiteNoteStore: NoteStore {
     }
 
     func importFile(_ url: URL) throws -> NoteSnapshot {
+        guard MarkdownFileAdmission.isAllowedMarkdownURL(url) else {
+            throw NoteStoreError.unreadable
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            throw NoteStoreError.unreadable
+        }
+
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -71,6 +97,9 @@ actor SQLiteNoteStore: NoteStore {
             throw NoteStoreError.open
         }
 
+        // Verify restrictive permissions before writing any private note content.
+        try enforceRestrictivePermissions()
+
         try replaceDatasetTransaction(
             in: db,
             revision: nextRevision,
@@ -78,8 +107,6 @@ actor SQLiteNoteStore: NoteStore {
             notes: noteRows,
             diagnostics: storedDiagnostics
         )
-
-        Self.applyRestrictivePermissions(directory: directoryURL, databaseURL: databaseURL)
 
         let newSnapshot = NoteSnapshot(
             revision: nextRevision,
@@ -100,20 +127,40 @@ actor SQLiteNoteStore: NoteStore {
         return base.appendingPathComponent(folderName, isDirectory: true)
     }
 
-    private static func applyRestrictivePermissions(directory: URL, databaseURL: URL) {
-        let fm = FileManager.default
-        try? fm.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o700))],
-            ofItemAtPath: directory.path
+    private static func defaultSetPermissions(_ url: URL, mode: Int16) throws {
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: mode)],
+            ofItemAtPath: url.path
         )
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let filePath = databaseURL.path + suffix
-            if fm.fileExists(atPath: filePath) {
-                try? fm.setAttributes(
-                    [.posixPermissions: NSNumber(value: Int16(0o600))],
-                    ofItemAtPath: filePath
-                )
+    }
+
+    private func enforceRestrictivePermissions() throws {
+        let fm = FileManager.default
+        do {
+            try permissionSetter(directoryURL, Self.directoryMode)
+            let dirAttrs = try fm.attributesOfItem(atPath: directoryURL.path)
+            guard let dirPerms = dirAttrs[.posixPermissions] as? NSNumber,
+                  (dirPerms.intValue & 0o777) == Int(Self.directoryMode) else {
+                throw NoteStoreError.open
             }
+
+            for suffix in Self.sidecarSuffixes {
+                let filePath = databaseURL.path + suffix
+                guard fm.fileExists(atPath: filePath) else {
+                    continue
+                }
+                let fileURL = URL(fileURLWithPath: filePath)
+                try permissionSetter(fileURL, Self.fileMode)
+                let fileAttrs = try fm.attributesOfItem(atPath: filePath)
+                guard let filePerms = fileAttrs[.posixPermissions] as? NSNumber,
+                      (filePerms.intValue & 0o777) == Int(Self.fileMode) else {
+                    throw NoteStoreError.open
+                }
+            }
+        } catch let error as NoteStoreError {
+            throw error
+        } catch {
+            throw NoteStoreError.open
         }
     }
 
@@ -142,6 +189,8 @@ actor SQLiteNoteStore: NoteStore {
             throw NoteStoreError.open
         }
 
+        try enforceRestrictivePermissions()
+
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         let openResult = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
@@ -156,16 +205,16 @@ actor SQLiteNoteStore: NoteStore {
         }
 
         sqlite3_busy_timeout(openedDB, 2_000)
-        Self.applyRestrictivePermissions(directory: directoryURL, databaseURL: databaseURL)
 
         do {
+            try enforceRestrictivePermissions()
             try configureAndValidateSchema(on: openedDB)
+            try enforceRestrictivePermissions()
         } catch {
             sqlite3_close(openedDB)
             throw error
         }
 
-        Self.applyRestrictivePermissions(directory: directoryURL, databaseURL: databaseURL)
         self.db = openedDB
         return openedDB
     }
@@ -194,7 +243,9 @@ actor SQLiteNoteStore: NoteStore {
         CREATE TABLE meta (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             revision INTEGER NOT NULL CHECK (revision >= 0),
-            empty_title_count INTEGER NOT NULL CHECK (empty_title_count >= 0)
+            empty_title_count INTEGER NOT NULL CHECK (empty_title_count >= 0),
+            note_count INTEGER NOT NULL CHECK (note_count >= 0),
+            diagnostic_count INTEGER NOT NULL CHECK (diagnostic_count >= 0)
         );
         CREATE TABLE notes (
             ordinal INTEGER PRIMARY KEY CHECK (ordinal >= 1),
@@ -210,7 +261,7 @@ actor SQLiteNoteStore: NoteStore {
             section_line INTEGER,
             message TEXT NOT NULL
         );
-        INSERT INTO meta (id, revision, empty_title_count) VALUES (1, 0, 0);
+        INSERT INTO meta (id, revision, empty_title_count, note_count, diagnostic_count) VALUES (1, 0, 0, 0, 0);
         PRAGMA user_version = \(Self.schemaVersion);
         COMMIT;
         """
@@ -273,8 +324,17 @@ actor SQLiteNoteStore: NoteStore {
         let rows = try loadNoteRows(from: db)
         let diagnostics = try loadDiagnostics(from: db)
 
+        guard rows.count == meta.noteCount,
+              diagnostics.count == meta.diagnosticCount else {
+            throw NoteStoreError.corrupt
+        }
+
         if meta.revision == 0 {
-            guard rows.isEmpty && diagnostics.isEmpty else {
+            guard meta.emptyTitleCount == 0,
+                  meta.noteCount == 0,
+                  meta.diagnosticCount == 0,
+                  rows.isEmpty,
+                  diagnostics.isEmpty else {
                 throw NoteStoreError.corrupt
             }
             return NoteSnapshot(revision: 0, notes: [], diagnostics: [])
@@ -295,9 +355,9 @@ actor SQLiteNoteStore: NoteStore {
         return NoteSnapshot(revision: meta.revision, notes: notes, diagnostics: diagnostics)
     }
 
-    private func loadMeta(from db: OpaquePointer) throws -> (revision: UInt64, emptyTitleCount: Int) {
+    private func loadMeta(from db: OpaquePointer) throws -> StoredMeta {
         var stmt: OpaquePointer?
-        let sql = "SELECT revision, empty_title_count FROM meta WHERE id = 1;"
+        let sql = "SELECT revision, empty_title_count, note_count, diagnostic_count FROM meta WHERE id = 1;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt else {
             throw NoteStoreError.corrupt
         }
@@ -308,10 +368,23 @@ actor SQLiteNoteStore: NoteStore {
         }
         let rawRevision = sqlite3_column_int64(statement, 0)
         let rawEmptyTitles = sqlite3_column_int64(statement, 1)
-        guard rawRevision >= 0, rawEmptyTitles >= 0 else {
+        let rawNoteCount = sqlite3_column_int64(statement, 2)
+        let rawDiagnosticCount = sqlite3_column_int64(statement, 3)
+        guard rawRevision >= 0,
+              rawEmptyTitles >= 0,
+              rawNoteCount >= 0,
+              rawDiagnosticCount >= 0,
+              let emptyTitleCount = Int(exactly: rawEmptyTitles),
+              let noteCount = Int(exactly: rawNoteCount),
+              let diagnosticCount = Int(exactly: rawDiagnosticCount) else {
             throw NoteStoreError.corrupt
         }
-        return (UInt64(rawRevision), Int(rawEmptyTitles))
+        return StoredMeta(
+            revision: UInt64(rawRevision),
+            emptyTitleCount: emptyTitleCount,
+            noteCount: noteCount,
+            diagnosticCount: diagnosticCount
+        )
     }
 
     private func loadNoteRows(from db: OpaquePointer) throws -> [StoredNoteRow] {
@@ -346,13 +419,14 @@ actor SQLiteNoteStore: NoteStore {
 
     private func loadDiagnostics(from db: OpaquePointer) throws -> [StoredDiagnostic] {
         var stmt: OpaquePointer?
-        let sql = "SELECT severity, code, line, section_line, message FROM diagnostics ORDER BY position ASC;"
+        let sql = "SELECT position, severity, code, line, section_line, message FROM diagnostics ORDER BY position ASC;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt else {
             throw NoteStoreError.corrupt
         }
         defer { sqlite3_finalize(statement) }
 
         var diagnostics: [StoredDiagnostic] = []
+        var expectedPosition: Int64 = 0
         while true {
             let rc = sqlite3_step(statement)
             if rc == SQLITE_DONE {
@@ -361,22 +435,27 @@ actor SQLiteNoteStore: NoteStore {
             guard rc == SQLITE_ROW else {
                 throw NoteStoreError.corrupt
             }
-            guard let severityRaw = readText(statement, column: 0),
-                  let severity = ImportDiagnostic.Severity(rawValue: severityRaw),
-                  let codeRaw = readText(statement, column: 1),
-                  let code = ImportDiagnostic.Code(rawValue: codeRaw),
-                  let message = readText(statement, column: 4) else {
+            let position = sqlite3_column_int64(statement, 0)
+            guard position == expectedPosition else {
                 throw NoteStoreError.corrupt
             }
-            let rawLine = sqlite3_column_int64(statement, 2)
+            expectedPosition += 1
+            guard let severityRaw = readText(statement, column: 1),
+                  let severity = ImportDiagnostic.Severity(rawValue: severityRaw),
+                  let codeRaw = readText(statement, column: 2),
+                  let code = ImportDiagnostic.Code(rawValue: codeRaw),
+                  let message = readText(statement, column: 5) else {
+                throw NoteStoreError.corrupt
+            }
+            let rawLine = sqlite3_column_int64(statement, 3)
             guard rawLine >= 1, let line = Int(exactly: rawLine) else {
                 throw NoteStoreError.corrupt
             }
             let sectionLine: Int?
-            if sqlite3_column_type(statement, 3) == SQLITE_NULL {
+            if sqlite3_column_type(statement, 4) == SQLITE_NULL {
                 sectionLine = nil
             } else {
-                let rawSectionLine = sqlite3_column_int64(statement, 3)
+                let rawSectionLine = sqlite3_column_int64(statement, 4)
                 guard rawSectionLine >= 1, let parsedSectionLine = Int(exactly: rawSectionLine) else {
                     throw NoteStoreError.corrupt
                 }
@@ -418,9 +497,18 @@ actor SQLiteNoteStore: NoteStore {
             try exec("DELETE FROM notes;", on: db)
             try exec("DELETE FROM meta;", on: db)
 
-            try insertMeta(revision: Int64(revision), emptyTitleCount: Int64(emptyTitleCount), on: db)
+            try insertMeta(
+                revision: Int64(revision),
+                emptyTitleCount: Int64(emptyTitleCount),
+                noteCount: Int64(notes.count),
+                diagnosticCount: Int64(diagnostics.count),
+                on: db
+            )
             try insertNotes(notes, on: db)
             try insertDiagnostics(diagnostics, on: db)
+
+            // Complete all fallible permission checks before committing so a failure rolls back cleanly.
+            try enforceRestrictivePermissions()
 
             try exec("COMMIT;", on: db)
         } catch {
@@ -435,9 +523,15 @@ actor SQLiteNoteStore: NoteStore {
         }
     }
 
-    private func insertMeta(revision: Int64, emptyTitleCount: Int64, on db: OpaquePointer) throws {
+    private func insertMeta(
+        revision: Int64,
+        emptyTitleCount: Int64,
+        noteCount: Int64,
+        diagnosticCount: Int64,
+        on db: OpaquePointer
+    ) throws {
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO meta (id, revision, empty_title_count) VALUES (1, ?, ?);"
+        let sql = "INSERT INTO meta (id, revision, empty_title_count, note_count, diagnostic_count) VALUES (1, ?, ?, ?, ?);"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let statement = stmt else {
             throw NoteStoreError.write
         }
@@ -445,6 +539,8 @@ actor SQLiteNoteStore: NoteStore {
 
         guard sqlite3_bind_int64(statement, 1, revision) == SQLITE_OK,
               sqlite3_bind_int64(statement, 2, emptyTitleCount) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 3, noteCount) == SQLITE_OK,
+              sqlite3_bind_int64(statement, 4, diagnosticCount) == SQLITE_OK,
               sqlite3_step(statement) == SQLITE_DONE else {
             throw NoteStoreError.write
         }

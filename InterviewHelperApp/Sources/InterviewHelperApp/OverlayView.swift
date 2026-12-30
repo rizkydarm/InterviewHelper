@@ -4,28 +4,123 @@ import SwiftUI
 struct OverlayView: View {
     let content: OverlayContent
     let textSize: OverlayTextSize
+    let isRunning: Bool
+    let audioStatus: String?
+    let acpStatus: String?
+    let importMessages: [String]
     var onAction: ((OverlayAction) -> Void)?
 
     init(
         content: OverlayContent,
         textSize: OverlayTextSize,
+        isRunning: Bool = false,
+        audioStatus: String? = nil,
+        acpStatus: String? = nil,
+        importMessages: [String] = [],
         onAction: ((OverlayAction) -> Void)? = nil
     ) {
         self.content = content
         self.textSize = textSize
+        self.isRunning = isRunning
+        self.audioStatus = audioStatus
+        self.acpStatus = acpStatus
+        self.importMessages = importMessages
         self.onAction = onAction
     }
 
     init(
         display: DisplayB,
         textSize: OverlayTextSize,
+        isRunning: Bool = false,
+        audioStatus: String? = nil,
+        acpStatus: String? = nil,
+        importMessages: [String] = [],
         onAction: ((OverlayAction) -> Void)? = nil
     ) {
         self.init(
             content: .selected(display, fullAnswer: nil, expanded: false),
             textSize: textSize,
+            isRunning: isRunning,
+            audioStatus: audioStatus,
+            acpStatus: acpStatus,
+            importMessages: importMessages,
             onAction: onAction
         )
+    }
+
+    static func emptyHeadline(
+        isRunning: Bool,
+        noHit: Bool,
+        audioStatus: String?
+    ) -> String {
+        if noHit {
+            return "No matching note"
+        }
+        let trimmedAudio = audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let audio = trimmedAudio, !audio.isEmpty {
+            let isListeningStatus = audio.localizedCaseInsensitiveContains("listening")
+            if !isRunning || !isListeningStatus {
+                return audio
+            }
+        }
+        if !isRunning {
+            return "Stopped"
+        }
+        return "Listening for question"
+    }
+
+    static func audioRecoveryGuidance(for audioStatus: String?) -> String? {
+        guard let raw = audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("system audio permission denied") {
+            return AudioPermission.systemAudio.denialRecoveryGuidance
+        }
+        if lower.contains("system audio access needed") {
+            return AudioPermission.systemAudio.prePromptExplanation
+        }
+        if lower.contains("speech recognition permission denied") {
+            return AudioPermission.speech.denialRecoveryGuidance
+        }
+        if lower.contains("local speech access needed") {
+            return AudioPermission.speech.prePromptExplanation
+        }
+        if lower.contains("unsupported") || lower.contains("unavailable on this mac") {
+            return AudioFailure.unsupportedLocale.recoveryGuidance
+        }
+        if lower.contains("model unavailable") || lower.contains("model required") {
+            return AudioFailure.assets.recoveryGuidance
+        }
+        if lower.contains("capture interrupted") {
+            return AudioFailure.capture.recoveryGuidance
+        }
+        if lower.contains("conversion error") {
+            return AudioFailure.conversion.recoveryGuidance
+        }
+        if lower.contains("stream reset") {
+            return AudioFailure.discontinuity.recoveryGuidance
+        }
+        if lower.contains("analysis error") {
+            return AudioFailure.analysis.recoveryGuidance
+        }
+        return nil
+    }
+
+    static func permissionSettingsURL(for audioStatus: String?) -> URL? {
+        guard let raw = audioStatus?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("system audio permission denied") || lower.contains("system audio access needed") {
+            return AudioPermission.systemAudio.settingsURL
+        }
+        if lower.contains("speech recognition permission denied") || lower.contains("local speech access needed") {
+            return AudioPermission.speech.settingsURL
+        }
+        return nil
     }
 
     private var cardBackground: Color {
@@ -81,11 +176,17 @@ struct OverlayView: View {
 
     @ViewBuilder
     private func emptyBody(transcript: String?, noHit: Bool) -> some View {
+        let headline = Self.emptyHeadline(
+            isRunning: isRunning,
+            noHit: noHit,
+            audioStatus: audioStatus
+        )
         VStack(alignment: .leading, spacing: 6) {
-            Text(noHit ? "No matching note" : "Listening for question")
+            Text(headline)
                 .font(.system(size: textSize.titlePointSize, weight: .medium))
-                .foregroundStyle(Color.white.opacity(noHit ? 0.80 : 0.62))
-                .lineLimit(1)
+                .foregroundStyle(Color.white.opacity(noHit ? 0.80 : 0.72))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
 
             if let transcript = normalizedText(transcript) {
                 Text(transcript)
@@ -95,6 +196,54 @@ struct OverlayView: View {
                     .truncationMode(.tail)
                     .lineSpacing(textSize.lineSpacing)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            statusDetails(includeAudioStatus: noHit || headline != normalizedText(audioStatus))
+        }
+    }
+
+    @ViewBuilder
+    private func statusDetails(includeAudioStatus: Bool) -> some View {
+        let audioLine = includeAudioStatus ? normalizedText(audioStatus) : nil
+        let acpLine = normalizedText(acpStatus)
+        let recovery = Self.audioRecoveryGuidance(for: audioStatus)
+        let importSummary = normalizedText(importMessages.first)
+        let diagnosticCount = max(0, importMessages.count - 1)
+
+        if audioLine != nil || acpLine != nil || recovery != nil || importSummary != nil {
+            VStack(alignment: .leading, spacing: 2) {
+                if let audioLine {
+                    Text(audioLine)
+                        .font(.system(size: max(9, textSize.sourcePointSize), weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.60))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let recovery {
+                    Text(recovery)
+                        .font(.system(size: max(9, textSize.sourcePointSize), weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.56))
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let acpLine {
+                    Text(acpLine)
+                        .font(.system(size: max(9, textSize.sourcePointSize), weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.54))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                if let importSummary {
+                    let suffix = diagnosticCount > 0 ? " (\(diagnosticCount) diag)" : ""
+                    Text("\(importSummary)\(suffix)")
+                        .font(.system(size: max(9, textSize.sourcePointSize), weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.52))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
             }
         }
     }
@@ -164,7 +313,31 @@ struct OverlayView: View {
                     }
                 }
             }
+
+            if let statusLine = compactSelectedStatusLine {
+                Text(statusLine)
+                    .font(.system(size: max(9, textSize.sourcePointSize), weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.52))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
         }
+    }
+
+    private var compactSelectedStatusLine: String? {
+        var parts: [String] = []
+        if let audio = normalizedText(audioStatus),
+           !audio.localizedCaseInsensitiveContains("listening") {
+            parts.append(audio)
+        }
+        if let acp = normalizedText(acpStatus),
+           !acp.localizedCaseInsensitiveContains("ready") {
+            parts.append(acp)
+        }
+        guard !parts.isEmpty else {
+            return nil
+        }
+        return parts.joined(separator: " • ")
     }
 
     @ViewBuilder

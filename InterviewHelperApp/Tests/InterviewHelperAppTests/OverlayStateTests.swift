@@ -234,4 +234,304 @@ final class OverlayStateTests: XCTestCase {
         XCTAssertEqual(keyCodes.count, 6)
         XCTAssertFalse(actions.contains(.dismissSearch))
     }
+
+    // MARK: - M9 Status, Recovery Guidance & Diagnostics
+
+    @MainActor
+    func testEmptyHeadlineNeverSaysListeningAfterStopOrDenial() {
+        let stoppedHeadline = OverlayView.emptyHeadline(
+            isRunning: false,
+            noHit: false,
+            audioStatus: nil
+        )
+        XCTAssertFalse(stoppedHeadline.localizedCaseInsensitiveContains("listening"))
+
+        let deniedText = AudioStatus.failed(.denied(.systemAudio)).userFacingSummary
+        let deniedHeadline = OverlayView.emptyHeadline(
+            isRunning: true,
+            noHit: false,
+            audioStatus: deniedText
+        )
+        XCTAssertFalse(deniedHeadline.localizedCaseInsensitiveContains("listening"))
+        XCTAssertEqual(deniedHeadline, deniedText)
+
+        let speechDeniedText = AudioStatus.failed(.denied(.speech)).userFacingSummary
+        let speechDeniedHeadline = OverlayView.emptyHeadline(
+            isRunning: false,
+            noHit: false,
+            audioStatus: speechDeniedText
+        )
+        XCTAssertFalse(speechDeniedHeadline.localizedCaseInsensitiveContains("listening"))
+
+        let assetHeadline = OverlayView.emptyHeadline(
+            isRunning: true,
+            noHit: false,
+            audioStatus: AudioStatus.downloading(fraction: 0.42).userFacingSummary
+        )
+        XCTAssertTrue(assetHeadline.contains("42%"))
+        XCTAssertFalse(assetHeadline.localizedCaseInsensitiveContains("listening"))
+
+        let noHitHeadline = OverlayView.emptyHeadline(
+            isRunning: true,
+            noHit: true,
+            audioStatus: AudioStatus.listening.userFacingSummary
+        )
+        XCTAssertEqual(noHitHeadline, "No matching note")
+
+        let listeningHeadline = OverlayView.emptyHeadline(
+            isRunning: true,
+            noHit: false,
+            audioStatus: AudioStatus.listening.userFacingSummary
+        )
+        XCTAssertEqual(listeningHeadline, "Listening for question")
+    }
+
+    @MainActor
+    func testCoordinatorExposesDiagnosticsAndPermissionRecovery() {
+        let coordinator = OverlayCoordinator(
+            panelController: OverlayPanelController(),
+            hotkeys: FakeHotkeyService()
+        )
+        let rendered = OverlayState(
+            content: .empty(transcript: "テスト", noHit: true),
+            search: nil,
+            isRunning: false,
+            isTranscriptVisible: true,
+            textSize: .small,
+            audioStatus: AudioStatus.failed(.denied(.systemAudio)).userFacingSummary,
+            acpStatus: "agy offline — local matching active",
+            importMessages: [
+                "Loaded 2 notes (1 with Q) — revision 1",
+                "WARNING [missingQuestion] line 10: Note has no Q line."
+            ]
+        )
+        coordinator.render(rendered)
+
+        XCTAssertEqual(coordinator.audioStatus, rendered.audioStatus)
+        XCTAssertEqual(coordinator.acpStatus, "agy offline — local matching active")
+        XCTAssertEqual(coordinator.importMessages.count, 2)
+        XCTAssertTrue(coordinator.isNoHit)
+        XCTAssertNotNil(coordinator.permissionRecoveryURL)
+        XCTAssertTrue(
+            coordinator.audioRecoveryGuidance?.contains("System Settings") ?? false
+        )
+        XCTAssertTrue(
+            coordinator.recordingScopeExplanation.contains("other apps")
+        )
+        XCTAssertTrue(
+            coordinator.recordingScopeExplanation.contains("never uses your microphone")
+        )
+    }
+
+    // MARK: - M13 Stale Search Row & Hold Behind Search
+
+    @MainActor
+    func testManualSearchModelCapturesVersionPerRow() {
+        let model = ManualSearchModel()
+        let firstID = NoteID(rawValue: "n001")!
+        let firstCandidate = Candidate(id: firstID, title: "Alpha")
+        model.update(
+            with: SearchState(version: 1, query: "al", results: [firstCandidate]),
+            textSize: .small
+        )
+        let capturedOldRow = model.resultRows[0]
+        XCTAssertEqual(capturedOldRow.version, 1)
+
+        // New query returns the same NoteID under version 2.
+        model.update(
+            with: SearchState(version: 2, query: "alpha", results: [firstCandidate]),
+            textSize: .small
+        )
+        let newRow = model.resultRows[0]
+        XCTAssertEqual(newRow.version, 2)
+        XCTAssertEqual(capturedOldRow.version, 1)
+        XCTAssertNotEqual(capturedOldRow.id, newRow.id)
+    }
+
+    @MainActor
+    func testCoordinatorRejectsStaleSearchSelectionWithRecurringID() {
+        let coordinator = OverlayCoordinator(
+            panelController: OverlayPanelController(),
+            hotkeys: FakeHotkeyService()
+        )
+        coordinator.send(.shortcut(.openSearch))
+        coordinator.send(.queryChanged("月面"))
+        let staleVersion = coordinator.state.search!.version
+        let recurringID = coordinator.state.search!.results.first!.id
+
+        coordinator.send(.queryChanged("月面図書館"))
+        let currentVersion = coordinator.state.search!.version
+        XCTAssertNotEqual(staleVersion, currentVersion)
+        XCTAssertTrue(coordinator.state.search!.results.contains(where: { $0.id == recurringID }))
+
+        // Click retained row from staleVersion: must be rejected and leave search open.
+        coordinator.send(.chooseResult(version: staleVersion, id: recurringID))
+        XCTAssertTrue(coordinator.isSearchOpen)
+
+        // Click current row: accepted and closes search.
+        coordinator.send(.chooseResult(version: currentVersion, id: recurringID))
+        XCTAssertFalse(coordinator.isSearchOpen)
+    }
+
+    @MainActor
+    func testCoordinatorHoldsAutomaticOutcomeBehindSearchAndRevealsOnDismiss() {
+        let coordinator = OverlayCoordinator(
+            panelController: OverlayPanelController(),
+            hotkeys: FakeHotkeyService()
+        )
+        let initialDisplay = makeDisplay(id: "n001", title: "Initial", candidates: [])
+        let midDisplay = makeDisplay(id: "n002", title: "MidQuestion", candidates: [])
+        let initialContent = OverlayContent.selected(initialDisplay, fullAnswer: nil, expanded: false)
+        let midContent = OverlayContent.selected(midDisplay, fullAnswer: nil, expanded: false)
+
+        coordinator.render(
+            OverlayState(
+                content: initialContent,
+                search: nil,
+                isRunning: true,
+                isTranscriptVisible: true,
+                textSize: .small,
+                audioStatus: AudioStatus.listening.userFacingSummary,
+                acpStatus: nil,
+                importMessages: []
+            )
+        )
+        XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n001"))
+
+        // Open search; panel stays on initialContent.
+        coordinator.render(
+            OverlayState(
+                content: initialContent,
+                search: SearchState(version: 1, query: "", results: []),
+                isRunning: true,
+                isTranscriptVisible: true,
+                textSize: .small,
+                audioStatus: AudioStatus.listening.userFacingSummary,
+                acpStatus: nil,
+                importMessages: []
+            )
+        )
+
+        // Automatic outcome arrives mid-composition: held behind search.
+        coordinator.render(
+            OverlayState(
+                content: midContent,
+                search: SearchState(version: 2, query: "m", results: [Candidate(id: midDisplay.id, title: midDisplay.title)]),
+                isRunning: true,
+                isTranscriptVisible: true,
+                textSize: .small,
+                audioStatus: AudioStatus.listening.userFacingSummary,
+                acpStatus: nil,
+                importMessages: []
+            )
+        )
+        XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n001"))
+
+        // Dismiss without choosing: newest outcome is revealed.
+        coordinator.render(
+            OverlayState(
+                content: midContent,
+                search: nil,
+                isRunning: true,
+                isTranscriptVisible: true,
+                textSize: .small,
+                audioStatus: AudioStatus.listening.userFacingSummary,
+                acpStatus: nil,
+                importMessages: []
+            )
+        )
+        XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n002"))
+    }
+
+    @MainActor
+    func testCoordinatorRendersResetStateWhenSearchClosesOnStopRevokeOrReplace() {
+        let listening = AudioStatus.listening.userFacingSummary
+        let denied = AudioStatus.failed(.denied(.systemAudio)).userFacingSummary
+        let replaceMessage = "Loaded 1 note (1 with Q) — revision 2"
+        let bufferedDisplay = makeDisplay(id: "n002", title: "BufferedMatch", candidates: [])
+        let bufferedContent = OverlayContent.selected(bufferedDisplay, fullAnswer: nil, expanded: false)
+
+        let cases: [(name: String, isRunning: Bool, audioStatus: String?, importMessages: [String])] = [
+            ("stop", false, nil, []),
+            ("revoke", false, denied, []),
+            ("replace", true, listening, [replaceMessage])
+        ]
+
+        for reset in cases {
+            let coordinator = OverlayCoordinator(
+                panelController: OverlayPanelController(),
+                hotkeys: FakeHotkeyService()
+            )
+            // Start with an empty panel.
+            coordinator.render(
+                OverlayState(
+                    content: .empty(transcript: nil, noHit: false),
+                    search: nil,
+                    isRunning: true,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: listening,
+                    acpStatus: nil,
+                    importMessages: []
+                )
+            )
+            XCTAssertNil(coordinator.displayedContent.display, reset.name)
+
+            // Open search while panel is empty.
+            coordinator.render(
+                OverlayState(
+                    content: .empty(transcript: nil, noHit: false),
+                    search: SearchState(version: 1, query: "", results: []),
+                    isRunning: true,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: listening,
+                    acpStatus: nil,
+                    importMessages: []
+                )
+            )
+
+            // Buffer a match behind the open search.
+            coordinator.render(
+                OverlayState(
+                    content: bufferedContent,
+                    search: SearchState(version: 2, query: "b", results: [Candidate(id: bufferedDisplay.id, title: bufferedDisplay.title)]),
+                    isRunning: true,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: listening,
+                    acpStatus: nil,
+                    importMessages: []
+                )
+            )
+            XCTAssertNil(coordinator.displayedContent.display, reset.name)
+
+            // Reset closes search with empty content and updated status.
+            coordinator.render(
+                OverlayState(
+                    content: .empty(transcript: nil, noHit: false),
+                    search: nil,
+                    isRunning: reset.isRunning,
+                    isTranscriptVisible: true,
+                    textSize: .small,
+                    audioStatus: reset.audioStatus,
+                    acpStatus: nil,
+                    importMessages: reset.importMessages
+                )
+            )
+            XCTAssertFalse(coordinator.isSearchOpen, reset.name)
+            XCTAssertNil(coordinator.displayedContent.display, reset.name)
+            XCTAssertEqual(coordinator.state.isRunning, reset.isRunning, reset.name)
+            XCTAssertEqual(coordinator.audioStatus, reset.audioStatus, reset.name)
+            XCTAssertEqual(coordinator.importMessages, reset.importMessages, reset.name)
+            if reset.name == "stop" || reset.name == "revoke" {
+                let headline = OverlayView.emptyHeadline(
+                    isRunning: coordinator.state.isRunning,
+                    noHit: coordinator.isNoHit,
+                    audioStatus: coordinator.audioStatus
+                )
+                XCTAssertFalse(headline.localizedCaseInsensitiveContains("listening"), reset.name)
+            }
+        }
+    }
 }

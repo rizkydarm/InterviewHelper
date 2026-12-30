@@ -1,5 +1,6 @@
 import Foundation
 import NoteCore
+import SQLite3
 import XCTest
 @testable import InterviewHelperApp
 
@@ -224,6 +225,228 @@ final class NoteStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("google"))
         XCTAssertTrue(text.contains("agy"))
         XCTAssertTrue(text.contains("local"))
+    }
+
+    func testTruncatedNoteSuffixDetectedOnReload() async throws {
+        let md = """
+        ## 一つ目のノート
+        Q: 最初の質問？
+        - 要点1…
+        ---
+        回答1。
+
+        ## 二つ目のノート
+        Q: 二番目の質問？
+        - 要点2…
+        ---
+        回答2。
+        """
+        let url = try writeFixture(named: "two.md", content: md)
+        let storeDir = tempDirectory.appendingPathComponent("truncated-notes", isDirectory: true)
+        let writer = SQLiteNoteStore(directory: storeDir)
+        let imported = try await writer.importFile(url)
+        XCTAssertEqual(imported.notes.count, 2)
+
+        try execSQL(
+            "DELETE FROM notes WHERE ordinal = 2;",
+            at: storeDir.appendingPathComponent("notes.sqlite3")
+        )
+
+        let reopened = SQLiteNoteStore(directory: storeDir)
+        do {
+            _ = try await reopened.current()
+            XCTFail("Expected NoteStoreError.corrupt when trailing note is missing")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .corrupt)
+        }
+    }
+
+    func testTruncatedDiagnosticAndPositionGapDetectedOnReload() async throws {
+        let md = """
+        Preamble line
+        ## ノートA
+        Keywords: test
+        - 要点…
+        ---
+        回答。
+        """
+        let url = try writeFixture(named: "diags.md", content: md)
+        let storeDir = tempDirectory.appendingPathComponent("truncated-diags", isDirectory: true)
+        let writer = SQLiteNoteStore(directory: storeDir)
+        let imported = try await writer.importFile(url)
+        XCTAssertGreaterThanOrEqual(imported.diagnostics.count, 2)
+
+        let lastPos = imported.diagnostics.count - 1
+        try execSQL(
+            "DELETE FROM diagnostics WHERE position = \(lastPos);",
+            at: storeDir.appendingPathComponent("notes.sqlite3")
+        )
+
+        let reopened = SQLiteNoteStore(directory: storeDir)
+        do {
+            _ = try await reopened.current()
+            XCTFail("Expected NoteStoreError.corrupt when trailing diagnostic is missing")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .corrupt)
+        }
+    }
+
+    func testImportRejectsNonMarkdownAndRemoteURLPreservingSnapshot() async throws {
+        let validURL = try writeFixture(named: "valid.md", content: "## Alpha\nQ: Q?\n- point\n---\nanswer\n")
+        let storeDir = tempDirectory.appendingPathComponent("admission", isDirectory: true)
+        let store = SQLiteNoteStore(directory: storeDir)
+        let initial = try await store.importFile(validURL)
+
+        let txtURL = try writeFixture(named: "plain.txt", content: "## Beta\nQ: Q?\n- point\n---\nanswer\n")
+        do {
+            _ = try await store.importFile(txtURL)
+            XCTFail("Expected .txt import to be rejected")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .unreadable)
+        }
+
+        let remoteURL = try XCTUnwrap(URL(string: "https://example.com/notes.md"))
+        do {
+            _ = try await store.importFile(remoteURL)
+            XCTFail("Expected non-file URL import to be rejected")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .unreadable)
+        }
+
+        let afterReject = try await store.current()
+        XCTAssertEqual(afterReject, initial)
+    }
+
+    func testPermissionHardeningTightensPermissivePathsAndSidecars() async throws {
+        let storeDir = tempDirectory.appendingPathComponent("perms", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: storeDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: Int16(0o755))]
+        )
+        let walURL = storeDir.appendingPathComponent("notes.sqlite3-wal")
+        try Data().write(to: walURL)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o644))],
+            ofItemAtPath: walURL.path
+        )
+
+        let store = SQLiteNoteStore(directory: storeDir)
+        _ = try await store.current()
+
+        let dirPerms = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: storeDir.path)[.posixPermissions] as? NSNumber
+        )
+        XCTAssertEqual(dirPerms.intValue & 0o777, 0o700)
+
+        let walPerms = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: walURL.path)[.posixPermissions] as? NSNumber
+        )
+        XCTAssertEqual(walPerms.intValue & 0o777, 0o600)
+    }
+
+    func testFailedPermissionHardeningFailsClosed() async throws {
+        let storeDir = tempDirectory.appendingPathComponent("perms-fail", isDirectory: true)
+        let store = SQLiteNoteStore(
+            directory: storeDir,
+            permissionSetter: { _, _ in
+                throw NSError(domain: "TestPermissionError", code: 1)
+            }
+        )
+        do {
+            _ = try await store.current()
+            XCTFail("Expected NoteStoreError.open when permission hardening fails")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .open)
+        }
+    }
+
+    func testFailedLastPermissionPassRollsBackLiveAndReopenedSnapshot() async throws {
+        final class PermissionFailureGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var armNextFailure = false
+            private var seenDirectoryAfterArm = false
+
+            func armLastPassFailure() {
+                lock.lock()
+                armNextFailure = true
+                seenDirectoryAfterArm = false
+                lock.unlock()
+            }
+
+            func check(_ url: URL) throws {
+                lock.lock()
+                defer { lock.unlock() }
+                guard armNextFailure else {
+                    return
+                }
+                // First pass after arming runs before BEGIN; fail on the second
+                // directory permission check inside the transaction before COMMIT.
+                if url.lastPathComponent != "notes.sqlite3",
+                   !url.lastPathComponent.hasPrefix("notes.sqlite3-") {
+                    if seenDirectoryAfterArm {
+                        throw NSError(domain: "TestPermissionError", code: 2)
+                    }
+                    seenDirectoryAfterArm = true
+                }
+            }
+        }
+
+        let gate = PermissionFailureGate()
+        let storeDir = tempDirectory.appendingPathComponent("perms-rollback", isDirectory: true)
+        let store = SQLiteNoteStore(
+            directory: storeDir,
+            permissionSetter: { url, mode in
+                try gate.check(url)
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: mode)],
+                    ofItemAtPath: url.path
+                )
+            }
+        )
+
+        let firstURL = try writeFixture(
+            named: "first.md",
+            content: "## Alpha\nQ: First?\n- point one\n---\nanswer one\n"
+        )
+        let initial = try await store.importFile(firstURL)
+        XCTAssertEqual(initial.revision, 1)
+        XCTAssertEqual(initial.notes.map(\.title), ["Alpha"])
+
+        let secondURL = try writeFixture(
+            named: "second.md",
+            content: "## Beta\nQ: Second?\n- point two\n---\nanswer two\n"
+        )
+        gate.armLastPassFailure()
+        do {
+            _ = try await store.importFile(secondURL)
+            XCTFail("Expected NoteStoreError.write when final pre-commit permission check fails")
+        } catch let error as NoteStoreError {
+            XCTAssertEqual(error, .write)
+        }
+
+        let liveAfterFailure = try await store.current()
+        XCTAssertEqual(liveAfterFailure, initial)
+
+        let reopened = SQLiteNoteStore(directory: storeDir)
+        let reloadedAfterFailure = try await reopened.current()
+        XCTAssertEqual(reloadedAfterFailure, initial)
+    }
+
+    private func execSQL(_ sql: String, at dbURL: URL) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let handle = db else {
+            if let db { sqlite3_close(db) }
+            XCTFail("Failed to open SQLite DB at \(dbURL.path)")
+            return
+        }
+        defer { sqlite3_close(handle) }
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+            let msg = String(cString: sqlite3_errmsg(handle))
+            XCTFail("SQL failed: \(msg)")
+            return
+        }
     }
 
     private func writeFixture(named name: String, content: String) throws -> URL {

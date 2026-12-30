@@ -3,12 +3,22 @@ import NoteCore
 import Observation
 import SwiftUI
 
+struct SearchResultRow: Identifiable, Equatable, Sendable {
+    let version: UInt64
+    let candidate: Candidate
+
+    var id: String {
+        "\(version):\(candidate.id.rawValue)"
+    }
+}
+
 @Observable
 @MainActor
 final class ManualSearchModel {
     var version: UInt64 = 0
     var query: String = ""
     var results: [Candidate] = []
+    var resultRows: [SearchResultRow] = []
     var highlightedIndex: Int = 0
     var textSize: OverlayTextSize = .small
     var focusRequestToken: Int = 0
@@ -17,32 +27,35 @@ final class ManualSearchModel {
         let isNewSession = version != search.version && search.query != query
         self.version = search.version
         self.results = search.results
+        self.resultRows = search.results.map {
+            SearchResultRow(version: search.version, candidate: $0)
+        }
         self.textSize = textSize
 
         if isNewSession {
             self.query = search.query
             self.highlightedIndex = 0
-        } else if results.isEmpty {
+        } else if resultRows.isEmpty {
             self.highlightedIndex = 0
-        } else if highlightedIndex >= results.count {
-            self.highlightedIndex = results.count - 1
+        } else if highlightedIndex >= resultRows.count {
+            self.highlightedIndex = resultRows.count - 1
         }
     }
 
     func moveSelection(by delta: Int) {
-        guard !results.isEmpty else {
+        guard !resultRows.isEmpty else {
             highlightedIndex = 0
             return
         }
         let next = highlightedIndex + delta
-        highlightedIndex = min(max(next, 0), results.count - 1)
+        highlightedIndex = min(max(next, 0), resultRows.count - 1)
     }
 
-    var highlightedCandidate: Candidate? {
-        guard !results.isEmpty, highlightedIndex >= 0, highlightedIndex < results.count else {
+    var highlightedRow: SearchResultRow? {
+        guard !resultRows.isEmpty, highlightedIndex >= 0, highlightedIndex < resultRows.count else {
             return nil
         }
-        return results[highlightedIndex]
+        return resultRows[highlightedIndex]
     }
 }
 
@@ -264,8 +277,8 @@ private struct ManualSearchView: View {
                     focusRequestToken: model.focusRequestToken,
                     onMoveSelection: { delta in model.moveSelection(by: delta) },
                     onSubmit: {
-                        if let candidate = model.highlightedCandidate {
-                            onChooseCandidate(model.version, candidate.id)
+                        if let row = model.highlightedRow {
+                            onChooseCandidate(row.version, row.candidate.id)
                         }
                     },
                     onCancel: onDismiss
@@ -293,7 +306,7 @@ private struct ManualSearchView: View {
                 .fill(Color.white.opacity(0.10))
                 .frame(height: 1)
 
-            if model.results.isEmpty {
+            if model.resultRows.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(
                         model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -307,10 +320,12 @@ private struct ManualSearchView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(model.results.enumerated()), id: \.element.id) { index, candidate in
+                        ForEach(Array(model.resultRows.enumerated()), id: \.element.id) { index, row in
                             let isHighlighted = index == model.highlightedIndex
+                            let capturedVersion = row.version
+                            let capturedID = row.candidate.id
                             Button {
-                                onChooseCandidate(model.version, candidate.id)
+                                onChooseCandidate(capturedVersion, capturedID)
                             } label: {
                                 HStack(spacing: 8) {
                                     Text(verbatim: "\(index + 1)")
@@ -323,7 +338,7 @@ private struct ManualSearchView: View {
                                         )
                                         .frame(width: 16, alignment: .trailing)
 
-                                    Text(candidate.title)
+                                    Text(row.candidate.title)
                                         .font(.system(size: max(12, model.textSize.basePointSize), weight: isHighlighted ? .semibold : .regular))
                                         .foregroundStyle(
                                             isHighlighted
