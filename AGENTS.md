@@ -4,8 +4,11 @@ Native macOS app: a floating overlay that shows the user's own
 pre-written interview Q&A notes (small font, always on top, over Zoom),
 with live transcript question detection in a later phase. It is a
 memory aid for the user's own memorised notes. It must never generate
-answers for the user during an interview; matching is local-first, and
-any AI fallback only retrieves/ranks the user's own notes.
+answers for the user during an interview. Locked decision
+(REQUIREMENTS.md): primary matching is full agy (Helium Medium)
+selecting a note ID from the question list; local keyword search and
+manual hotkey search are mandatory fallbacks. Answers, full notes,
+and audio never leave the Mac.
 
 ## Hard constraints
 

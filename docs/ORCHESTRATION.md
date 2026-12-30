@@ -35,13 +35,14 @@ NaraRouter). Max 2 agents actively running at once on the VPS.
 6. macOS build verification happens on the user's Mac or macOS CI
    (GitHub Actions). Linux results never substitute for it.
 
-## Phases (proposed, pending user confirmation)
+## Phases (confirmed by user 2026-12-30; detail in PRD.md)
 
-- Phase 0: Architecture + skeleton. Swift package layout, pure-Swift
-  notes model + Markdown/JSON import, keyword matching engine with
-  unit tests (Linux-verifiable), AppKit menu-bar app + floating
-  non-activating overlay panel skeleton (Mac-verified).
-- Phase 1: Live transcript (on-device Speech, Japanese), question
-  detection, auto-show matched note, hotkeys.
-- Phase 2: Notion import/sync, settings UI, signing/notarization,
-  distribution build.
+- Phase 0: Benchmark + skeleton. agy latency benchmark (headless vs
+  ACP, gate p95 ≤ 3 s), NoteCore pure-Swift package (one-Markdown-file
+  import, keyword fallback matcher, unit tests), overlay panel
+  skeleton (Mac-verified). Execution plan: PHASE0-PLAN.md (Sol).
+- Phase 1: Live Interview Mode. System-audio capture, Japanese STT,
+  question detection, full-agy matching, display B/C, hotkeys,
+  offline fallback.
+- Phase 2: Practice Mode, settings UI, signing/notarization,
+  distribution build if requested. Notion sync is post-MVP only.
