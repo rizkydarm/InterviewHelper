@@ -53,11 +53,29 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         )
     }
 
-    func show(content: OverlayContent, textSize: OverlayTextSize) {
-        let panel = ensurePanel(content: content, textSize: textSize)
+    func show(
+        content: OverlayContent,
+        textSize: OverlayTextSize,
+        isRunning: Bool = false,
+        audioStatus: String? = nil,
+        acpStatus: String? = nil,
+        importMessages: [String] = []
+    ) {
+        let panel = ensurePanel(
+            content: content,
+            textSize: textSize,
+            isRunning: isRunning,
+            audioStatus: audioStatus,
+            acpStatus: acpStatus,
+            importMessages: importMessages
+        )
         updateContent(
             content: content,
             textSize: textSize,
+            isRunning: isRunning,
+            audioStatus: audioStatus,
+            acpStatus: acpStatus,
+            importMessages: importMessages,
             preserveTopLeft: hasInitialPlacement
         )
 
@@ -82,13 +100,24 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         )
     }
 
-    func update(content: OverlayContent, textSize: OverlayTextSize) {
+    func update(
+        content: OverlayContent,
+        textSize: OverlayTextSize,
+        isRunning: Bool = false,
+        audioStatus: String? = nil,
+        acpStatus: String? = nil,
+        importMessages: [String] = []
+    ) {
         guard panel != nil else {
             return
         }
         updateContent(
             content: content,
             textSize: textSize,
+            isRunning: isRunning,
+            audioStatus: audioStatus,
+            acpStatus: acpStatus,
+            importMessages: importMessages,
             preserveTopLeft: hasInitialPlacement
         )
     }
@@ -101,7 +130,14 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         syncVisibility()
     }
 
-    private func ensurePanel(content: OverlayContent, textSize: OverlayTextSize) -> OverlayPanel {
+    private func ensurePanel(
+        content: OverlayContent,
+        textSize: OverlayTextSize,
+        isRunning: Bool,
+        audioStatus: String?,
+        acpStatus: String?,
+        importMessages: [String]
+    ) -> OverlayPanel {
         if let panel {
             return panel
         }
@@ -113,7 +149,14 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         panel.isMovableByWindowBackground = false
 
         let hostingView = OverlayHostingView(
-            rootView: makeRootView(content: content, textSize: textSize)
+            rootView: makeRootView(
+                content: content,
+                textSize: textSize,
+                isRunning: isRunning,
+                audioStatus: audioStatus,
+                acpStatus: acpStatus,
+                importMessages: importMessages
+            )
         )
         panel.contentView = hostingView
         panel.delegate = self
@@ -126,10 +169,21 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
         return panel
     }
 
-    private func makeRootView(content: OverlayContent, textSize: OverlayTextSize) -> OverlayView {
+    private func makeRootView(
+        content: OverlayContent,
+        textSize: OverlayTextSize,
+        isRunning: Bool,
+        audioStatus: String?,
+        acpStatus: String?,
+        importMessages: [String]
+    ) -> OverlayView {
         OverlayView(
             content: content,
             textSize: textSize,
+            isRunning: isRunning,
+            audioStatus: audioStatus,
+            acpStatus: acpStatus,
+            importMessages: importMessages,
             onAction: { [weak self] action in
                 self?.onAction?(action)
             }
@@ -139,13 +193,24 @@ final class OverlayPanelController: NSObject, NSWindowDelegate {
     private func updateContent(
         content: OverlayContent,
         textSize: OverlayTextSize,
+        isRunning: Bool,
+        audioStatus: String?,
+        acpStatus: String?,
+        importMessages: [String],
         preserveTopLeft: Bool
     ) {
         guard let panel, let hostingView else {
             return
         }
 
-        hostingView.rootView = makeRootView(content: content, textSize: textSize)
+        hostingView.rootView = makeRootView(
+            content: content,
+            textSize: textSize,
+            isRunning: isRunning,
+            audioStatus: audioStatus,
+            acpStatus: acpStatus,
+            importMessages: importMessages
+        )
         hostingView.layoutSubtreeIfNeeded()
 
         let fittingSize = hostingView.fittingSize

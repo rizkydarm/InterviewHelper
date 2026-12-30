@@ -15,7 +15,7 @@ struct OverlayMenuContent: View {
 
     var body: some View {
         Button("Start Interview Mode") {
-            coordinator.send(.start)
+            coordinator.requestStartWithRecordingDisclosure()
         }
         .disabled(coordinator.state.isRunning)
 
@@ -23,6 +23,48 @@ struct OverlayMenuContent: View {
             coordinator.send(.stop)
         }
         .disabled(!coordinator.state.isRunning)
+
+        Menu("Recording Scope") {
+            Text(coordinator.recordingScopeExplanation)
+        }
+
+        Divider()
+
+        Menu("Status") {
+            Text(coordinator.state.isRunning ? "Session: Running" : "Session: Stopped")
+
+            if let audioStatus = coordinator.audioStatus, !audioStatus.isEmpty {
+                Text("Audio: \(audioStatus)")
+            } else {
+                Text(coordinator.state.isRunning ? "Audio: Checking…" : "Audio: Stopped")
+            }
+
+            if let recovery = coordinator.audioRecoveryGuidance {
+                Text(recovery)
+            }
+
+            if coordinator.permissionRecoveryURL != nil {
+                Button("Open System Settings…") {
+                    coordinator.openPermissionSettings()
+                }
+            }
+
+            if let acpStatus = coordinator.acpStatus, !acpStatus.isEmpty {
+                Text("CLI: \(acpStatus)")
+            }
+
+            if coordinator.isNoHit {
+                Text("Local Match: No matching note")
+            }
+        }
+
+        if !coordinator.importMessages.isEmpty {
+            Menu("Import Diagnostics (\(coordinator.importMessages.count))") {
+                ForEach(Array(coordinator.importMessages.enumerated()), id: \.offset) { _, message in
+                    Text(message)
+                }
+            }
+        }
 
         Divider()
 
