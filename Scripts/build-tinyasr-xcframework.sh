@@ -9,14 +9,25 @@ source "${PINNED_DIR}/PINNED.env"
 OUTPUT_XCFRAMEWORK="${TINYASR_OUTPUT_XCFRAMEWORK:-${REPO_ROOT}/InterviewHelperApp/Vendor/CTinyASR.xcframework}"
 WORK_DIR="${TINYASR_WORK_DIR:-${TMPDIR:-/tmp}/tinyasr-xcframework-build}"
 VERIFY_ONLY=0
+VERIFY_BINARY=""
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --verify-only)
       VERIFY_ONLY=1
+      shift
+      ;;
+    --verify-binary)
+      shift
+      if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+        echo "--verify-binary requires a binary path" >&2
+        exit 2
+      fi
+      VERIFY_BINARY="$1"
+      shift
       ;;
     *)
-      echo "Unknown argument: $arg" >&2
+      echo "Unknown argument: $1" >&2
       exit 2
       ;;
   esac
@@ -42,6 +53,20 @@ sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
 }
 
+find_rust_llvm_nm() {
+  if command -v rustc >/dev/null 2>&1; then
+    local sysroot host candidate
+    sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+    host="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}')"
+    candidate="${sysroot}/lib/rustlib/${host}/bin/llvm-nm"
+    if [ -n "${sysroot}" ] && [ -n "${host}" ] && [ -x "${candidate}" ]; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 verify_library_symbols_and_arch() {
   local lib_path="$1"
   test -f "${lib_path}"
@@ -53,15 +78,76 @@ verify_library_symbols_and_arch() {
     exit 1
   fi
 
-  local defined_symbols
-  defined_symbols="$(nm -gU "${lib_path}")"
+  local members
+  members="$(ar t "${lib_path}")"
+  if ! printf '%s\n' "${members}" | grep -Eq '\.o$'; then
+    echo "Archive ${lib_path} contains no object members." >&2
+    exit 1
+  fi
+
+  local llvm_nm=""
+  if llvm_nm="$(find_rust_llvm_nm)"; then
+    local defined_symbols
+    defined_symbols="$("${llvm_nm}" --defined-only --extern-only "${lib_path}")"
+    for sym in "${REQUIRED_SYMBOLS[@]}"; do
+      local bare_sym="${sym#_}"
+      if ! printf '%s\n' "${defined_symbols}" | grep -Eq "[[:space:]][Tt][[:space:]]+_?${bare_sym}$"; then
+        echo "Missing required exported C symbol in ${lib_path}: ${sym}" >&2
+        exit 1
+      fi
+    done
+    echo "Verified arm64 archive and ${#REQUIRED_SYMBOLS[@]} required tinyASR C symbols via Rust llvm-nm."
+    return 0
+  fi
+
+  if [ "${CI:-}" = "true" ] && [ "${VERIFY_ONLY}" -eq 0 ]; then
+    echo "Rust llvm-nm (llvm-tools component) is required for cold CI builds." >&2
+    exit 1
+  fi
+
+  # Warm-cache / toolchain-absent fallback: verify archive symbol table strings without invoking
+  # Apple nm (whose older libLTO cannot parse Rust LLVM bitcode sections in static archives).
+  local archive_strings
+  archive_strings="$(strings - "${lib_path}")"
   for sym in "${REQUIRED_SYMBOLS[@]}"; do
-    if ! printf '%s\n' "${defined_symbols}" | grep -Eq "[[:space:]]T[[:space:]]+${sym}$"; then
-      echo "Missing required exported C symbol in ${lib_path}: ${sym}" >&2
+    local bare_sym="${sym#_}"
+    if ! printf '%s\n' "${archive_strings}" | grep -Eq "^_?${bare_sym}$"; then
+      echo "Missing required tinyASR C symbol in archive strings (${lib_path}): ${sym}" >&2
       exit 1
     fi
   done
-  echo "Verified arm64 archive and ${#REQUIRED_SYMBOLS[@]} required tinyASR C symbols."
+  echo "Verified arm64 archive (.o members + ${#REQUIRED_SYMBOLS[@]} required tinyASR symbols via ar t + strings)."
+}
+
+verify_linked_binary() {
+  local bin_path="$1"
+  test -f "${bin_path}"
+  lipo -archs "${bin_path}" | grep -qw arm64
+
+  if otool -L "${bin_path}" | grep -qi "tinyasr"; then
+    echo "tinyasr must be statically linked, not referenced as an external dylib (${bin_path})." >&2
+    exit 1
+  fi
+
+  local llvm_nm=""
+  if llvm_nm="$(find_rust_llvm_nm)"; then
+    "${llvm_nm}" --defined-only "${bin_path}" | grep -Eq "[[:space:]][Tt][[:space:]]+_?tinyasr_version$"
+    echo "Verified _tinyasr_version statically linked into ${bin_path} via Rust llvm-nm."
+    return 0
+  fi
+
+  if nm -gU "${bin_path}" 2>/dev/null | grep -Eq "[[:space:]][Tt][[:space:]]+_?tinyasr_version$"; then
+    echo "Verified _tinyasr_version statically linked into ${bin_path} via nm."
+    return 0
+  fi
+
+  if strings - "${bin_path}" | grep -Eq "^_?tinyasr_version$"; then
+    echo "Verified _tinyasr_version statically linked into ${bin_path} via strings."
+    return 0
+  fi
+
+  echo "Missing statically linked _tinyasr_version in ${bin_path}." >&2
+  exit 1
 }
 
 verify_xcframework() {
@@ -97,6 +183,11 @@ verify_xcframework() {
   verify_library_symbols_and_arch "${slice_dir}/libtinyasr.a"
   echo "Verified CTinyASR.xcframework at ${xcf}."
 }
+
+if [ -n "${VERIFY_BINARY}" ]; then
+  verify_linked_binary "${VERIFY_BINARY}"
+  exit 0
+fi
 
 if [ "${VERIFY_ONLY}" -eq 1 ]; then
   verify_xcframework "${OUTPUT_XCFRAMEWORK}"

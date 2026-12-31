@@ -86,6 +86,7 @@ jobs:
         with:
           toolchain: ${{ steps.tinyasr_env.outputs.toolchain }}
           targets: ${{ steps.tinyasr_env.outputs.target }}
+          components: llvm-tools
 
       - name: Build or verify CTinyASR.xcframework
         run: |
@@ -119,9 +120,7 @@ jobs:
             swift build --arch arm64 --package-path InterviewHelperApp
             BIN_DIR="$(swift build --arch arm64 --package-path InterviewHelperApp --show-bin-path)"
             BIN_PATH="${BIN_DIR}/InterviewHelperApp"
-            nm -u -g "${BIN_PATH}" >/dev/null 2>&1 || true
-            nm "${BIN_PATH}" | grep -Eq "[[:space:]]_tinyasr_version$"
-            echo "Verified _tinyasr_version statically linked into ${BIN_PATH}"
+            ./Scripts/build-tinyasr-xcframework.sh --verify-binary "${BIN_PATH}"
           fi
 
   package:
@@ -204,6 +203,7 @@ jobs:
         with:
           toolchain: ${{ steps.tinyasr_env.outputs.toolchain }}
           targets: ${{ steps.tinyasr_env.outputs.target }}
+          components: llvm-tools
 
       - name: Build or verify CTinyASR.xcframework
         run: |
@@ -239,11 +239,7 @@ jobs:
           lipo -archs "${BIN_PATH}" | grep -qw arm64
 
           # Verify tinyASR runtime is statically linked inside the executable (no external dylib).
-          nm "${BIN_PATH}" | grep -Eq "[[:space:]]_tinyasr_version$"
-          if otool -L "${BIN_PATH}" | grep -qi "tinyasr"; then
-            echo "::error::tinyasr must be statically linked, not referenced as an external dylib."
-            exit 1
-          fi
+          ./Scripts/build-tinyasr-xcframework.sh --verify-binary "${BIN_PATH}"
 
           BUILD_VERSION_OUT="$(otool -l "${BIN_PATH}")"
           BIN_MINOS="$(printf '%s\n' "${BUILD_VERSION_OUT}" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
