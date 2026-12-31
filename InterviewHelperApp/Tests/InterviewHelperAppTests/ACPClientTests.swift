@@ -300,6 +300,22 @@ final class ACPClientTests: XCTestCase {
         return true
     }
 
+    private static func waitUntilAsyncCondition(
+        timeout: Duration = .seconds(2),
+        pollIntervalNanoseconds: UInt64 = 2_000_000,
+        condition: @Sendable () async -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline: ContinuousClock.Instant = clock.now.advanced(by: timeout)
+        while !(await condition()) {
+            if Task<Never, Never>.isCancelled || clock.now >= deadline {
+                return false
+            }
+            try? await Task<Never, Never>.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+        return true
+    }
+
     private func waitForStatus(
         _ expected: ACPStatus,
         in stream: AsyncStream<ACPStatus>
@@ -2027,5 +2043,249 @@ final class ACPClientTests: XCTestCase {
         XCTAssertEqual(factory3.spawnCount, 1)
         XCTAssertFalse(child3.isTerminated)
         await client3.stop(generation: 2)
+    }
+
+    func testM2DecoderBufferedLateUntaggedChunkBeforeBDispatchNeverReturnsATurnID() async throws {
+        let (_, request) = sampleNotesAndRequest()
+
+        // 1. Exact round-3 counterexample:
+        //    Pause B's write on child 0, let the decoder buffer A's late untagged agent_message_chunk
+        //    WITHOUT its newline, synchronize on buffering, release B and synchronize on B's dispatch,
+        //    then send the newline and B's empty-text end_turn. B must NEVER return A's ID (n001);
+        //    the client must reject with protocolFailure, retire child 0, and recover on child 1.
+        let turnBWritePaused = AsyncGate()
+        let promptCounter = LockedBox(0)
+        let turnBRPCIDBox = LockedBox<ACPRPCID?>(nil)
+        let factory1 = FakeACPChildFactory { spawnIndex in
+            FakeACPChild(
+                beforeWrite: { data in
+                    guard spawnIndex == 0,
+                          let text = String(data: data, encoding: .utf8),
+                          text.contains("\"session/prompt\"") else {
+                        return
+                    }
+                    let count = promptCounter.withLock { n -> Int in
+                        n += 1
+                        return n
+                    }
+                    if count == 2 {
+                        await turnBWritePaused.enterAndAwaitRelease()
+                    }
+                },
+                onWrite: { frame, child in
+                    if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-m2-buf-\(spawnIndex)") {
+                        return
+                    }
+                    guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                        return
+                    }
+                    let idStr = Self.rpcIDJSON(id)
+                    if spawnIndex == 0 {
+                        let count = promptCounter.withLock { $0 }
+                        if count == 1 {
+                            child.emitStdout(
+                                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-buf-0\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.92}\"}}}}\n" +
+                                "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                            )
+                        } else {
+                            // Record B's dispatched RPC ID; test emits newline + empty-text end_turn after observing dispatch.
+                            turnBRPCIDBox.withLock { $0 = id }
+                        }
+                    } else {
+                        child.emitStdout(
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-buf-\(spawnIndex)\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n003\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.96}\"}}}}\n" +
+                            "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                        )
+                    }
+                }
+            )
+        }
+
+        let client1 = ACPClient(
+            childFactory: factory1,
+            configuration: fastTestConfig(backoffNS: [10_000_000])
+        )
+        let stream1 = await client1.start(generation: 1, cliPath: nil)
+        var iter1 = stream1.makeAsyncIterator()
+        while let st = await iter1.next() {
+            if st == .ready { break }
+        }
+
+        // Turn A succeeds with n001 on child 0.
+        let turnA = try await client1.match(request)
+        XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+        XCTAssertEqual(factory1.spawnCount, 1)
+
+        // Start Turn B on the SAME child 0 and pause before dispatch.
+        let turnBTask = Task { try await client1.match(request) }
+        await turnBWritePaused.waitUntilEntered()
+        XCTAssertEqual(factory1.spawnCount, 1)
+
+        // Buffer A's late untagged agent_message_chunk WITHOUT its trailing newline.
+        let child0 = try XCTUnwrap(factory1.children.first)
+        let partialLateChunk = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-buf-0\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.98}\"}}}}"
+        let expectedPartialBytes = partialLateChunk.utf8.count
+        child0.emitStdout(partialLateChunk)
+
+        let bufferedBeforeDispatch = await Self.waitUntilAsyncCondition(timeout: .seconds(2)) {
+            await client1.bufferedDecoderByteCount == expectedPartialBytes
+        }
+        XCTAssertTrue(bufferedBeforeDispatch, "Decoder must buffer A's partial untagged chunk before B dispatches")
+
+        // Now dispatch Turn B and wait until B's prompt has actually been written to child 0.
+        turnBWritePaused.open()
+        let bDispatched = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            turnBRPCIDBox.withLock { $0 != nil }
+        }
+        XCTAssertTrue(bDispatched, "Turn B must dispatch before completing the buffered frame")
+        let turnBID = try XCTUnwrap(turnBRPCIDBox.withLock { $0 })
+        let turnBIDStr = Self.rpcIDJSON(turnBID)
+
+        // Complete A's buffered chunk with newline and immediately follow with B's empty-text end_turn.
+        child0.emitStdout("\n{\"jsonrpc\":\"2.0\",\"id\":\(turnBIDStr),\"result\":{\"stopReason\":\"end_turn\"}}\n")
+
+        do {
+            let selection = try await turnBTask.value
+            XCTFail("Turn B must never return A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .protocolFailure)
+        }
+
+        var recoveredReady = false
+        while let st = await iter1.next() {
+            if st == .ready {
+                recoveredReady = true
+                break
+            }
+        }
+        XCTAssertTrue(recoveredReady)
+        XCTAssertTrue(child0.isTerminated)
+        XCTAssertEqual(factory1.spawnCount, 2)
+
+        let turnC = try await client1.match(request)
+        XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+        await client1.stop(generation: 2)
+
+        // 2. Positive controls on the same child:
+        //    (a) Decoder-buffered late chunk explicitly tagged with A's rpcId does NOT retire child 0.
+        //    (b) Decoder-buffered lone CR ("\r") before dispatch followed by LF + B's valid chunk does NOT retire child 0.
+        struct PositiveState {
+            var promptCount = 0
+            var turnARPCID: ACPRPCID?
+            var turnBRPCID: ACPRPCID?
+            var turnCRPCID: ACPRPCID?
+        }
+        let positiveState = LockedBox(PositiveState())
+        let turnBGate = AsyncGate()
+        let turnCGate = AsyncGate()
+        let factory2 = FakeACPChildFactory { _ in
+            FakeACPChild(
+                beforeWrite: { data in
+                    guard let text = String(data: data, encoding: .utf8),
+                          text.contains("\"session/prompt\"") else {
+                        return
+                    }
+                    let count = positiveState.withLock { s -> Int in
+                        s.promptCount += 1
+                        return s.promptCount
+                    }
+                    if count == 2 {
+                        await turnBGate.enterAndAwaitRelease()
+                    } else if count == 3 {
+                        await turnCGate.enterAndAwaitRelease()
+                    }
+                },
+                onWrite: { frame, child in
+                    if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-m2-pos") {
+                        return
+                    }
+                    guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                        return
+                    }
+                    let count = positiveState.withLock { s -> Int in
+                        if s.promptCount == 1 {
+                            s.turnARPCID = id
+                        } else if s.promptCount == 2 {
+                            s.turnBRPCID = id
+                        } else if s.promptCount == 3 {
+                            s.turnCRPCID = id
+                        }
+                        return s.promptCount
+                    }
+                    if count == 1 {
+                        let idStr = Self.rpcIDJSON(id)
+                        child.emitStdout(
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-pos\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.9}\"}}}}\n" +
+                            "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                        )
+                    }
+                }
+            )
+        }
+
+        let client2 = ACPClient(childFactory: factory2, configuration: fastTestConfig())
+        let stream2 = await client2.start(generation: 1, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream2)
+
+        let posA = try await client2.match(request)
+        XCTAssertEqual(posA.matchedID.rawValue, "n001")
+        let posAID = try XCTUnwrap(positiveState.withLock { $0.turnARPCID })
+        let posAIDStr = Self.rpcIDJSON(posAID)
+        let child2 = try XCTUnwrap(factory2.children.first)
+
+        // (a) Partial tagged chunk from A buffered before B dispatches.
+        let posBTask = Task { try await client2.match(request) }
+        await turnBGate.waitUntilEntered()
+
+        let partialTagged = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-pos\",\"rpcId\":\(posAIDStr),\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.99}\"}}}}"
+        let expectedTaggedBytes = partialTagged.utf8.count
+        child2.emitStdout(partialTagged)
+        let taggedBuffered = await Self.waitUntilAsyncCondition(timeout: .seconds(2)) {
+            await client2.bufferedDecoderByteCount == expectedTaggedBytes
+        }
+        XCTAssertTrue(taggedBuffered)
+
+        turnBGate.open()
+        let posBDispatched = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            positiveState.withLock { $0.turnBRPCID != nil }
+        }
+        XCTAssertTrue(posBDispatched)
+        let posBIDStr = Self.rpcIDJSON(try XCTUnwrap(positiveState.withLock { $0.turnBRPCID }))
+
+        child2.emitStdout(
+            "\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-pos\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n003\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.95}\"}}}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":\(posBIDStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+        )
+        let posB = try await posBTask.value
+        XCTAssertEqual(posB.matchedID.rawValue, "n003")
+        XCTAssertEqual(factory2.spawnCount, 1)
+        XCTAssertFalse(child2.isTerminated)
+
+        // (b) Split blank CRLF ("\r" before C dispatches, "\n" + C's response after C dispatches).
+        let posCTask = Task { try await client2.match(request) }
+        await turnCGate.waitUntilEntered()
+
+        child2.emitStdout("\r")
+        let crBuffered = await Self.waitUntilAsyncCondition(timeout: .seconds(2)) {
+            await client2.bufferedDecoderByteCount == 1
+        }
+        XCTAssertTrue(crBuffered)
+
+        turnCGate.open()
+        let posCDispatched = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            positiveState.withLock { $0.turnCRPCID != nil }
+        }
+        XCTAssertTrue(posCDispatched)
+        let posCIDStr = Self.rpcIDJSON(try XCTUnwrap(positiveState.withLock { $0.turnCRPCID }))
+
+        child2.emitStdout(
+            "\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-pos\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n003\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.94}\"}}}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":\(posCIDStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+        )
+        let posC = try await posCTask.value
+        XCTAssertEqual(posC.matchedID.rawValue, "n003")
+        XCTAssertEqual(factory2.spawnCount, 1)
+        XCTAssertFalse(child2.isTerminated)
+        await client2.stop(generation: 2)
     }
 }

@@ -997,4 +997,168 @@ final class QuestionDetectorTests: XCTestCase {
         XCTAssertEqual(eventsValid[0].segment.text, "月面図書館のプロジェクトで、どんな工夫をしましたか？")
         XCTAssertEqual(eventsValid[0].segment.range, Duration.zero..<Duration.seconds(3))
     }
+
+    func testM5SuccessorBoundaryPreservedAfterRemovalAcrossSubsequentSilenceBatches() {
+        let origin = ContinuousClock().now
+        let questionA = TranscriptSegment(
+            text: "強みは何ですか？",
+            range: Duration.zero..<Duration.seconds(2)
+        )
+        let questionB = TranscriptSegment(
+            text: "志望動機をお聞かせください。",
+            range: Duration.milliseconds(2700)..<Duration.milliseconds(4500)
+        )
+
+        // 1. Exact round-3 counterexample:
+        //    Continuous activity [0, 4.5), distinct question finals A [0, 2) and B [2.7, 4.5),
+        //    then silence [4.5, 5.0) followed by silence [5.0, 5.1).
+        //    First batch emits B and removes B; A must retain B's lower bound (2.7s) and NEVER
+        //    reuse B's silence on the second batch. Only B emits across both batches.
+        var detector1 = QuestionDetector()
+        XCTAssertTrue(
+            detector1.ingestAudioActivityBatch(
+                range: Duration.zero..<Duration.milliseconds(4500),
+                isSpeechActive: true,
+                observedAt: origin.advanced(by: .milliseconds(4500)),
+                detectedAt: origin.advanced(by: .milliseconds(4500))
+            ).isEmpty
+        )
+        XCTAssertNil(detector1.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(4550))))
+        XCTAssertNil(detector1.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4600))))
+
+        let batch1DetectedAt = origin.advanced(by: .seconds(5))
+        let batch1 = detector1.ingestAudioActivityBatch(
+            range: Duration.milliseconds(4500)..<Duration.seconds(5),
+            isSpeechActive: false,
+            observedAt: batch1DetectedAt,
+            detectedAt: batch1DetectedAt
+        )
+        let batch2 = detector1.ingestAudioActivityBatch(
+            range: Duration.seconds(5)..<Duration.milliseconds(5100),
+            isSpeechActive: false,
+            observedAt: origin.advanced(by: .milliseconds(5100)),
+            detectedAt: origin.advanced(by: .milliseconds(5100))
+        )
+
+        XCTAssertEqual(batch1.count, 1)
+        XCTAssertEqual(batch1[0].segment, questionB)
+        XCTAssertEqual(batch1[0].speechEnd, origin.advanced(by: .milliseconds(4500)))
+        XCTAssertEqual(batch1[0].detectedEnd, batch1DetectedAt)
+        XCTAssertTrue(batch2.isEmpty, "Question A must not reuse B's silence after B is removed")
+        XCTAssertEqual((batch1 + batch2).map(\.segment), [questionB])
+
+        // Even additional trailing silence via single-event API must never emit stale A.
+        XCTAssertNil(
+            detector1.ingestAudioActivity(
+                range: Duration.milliseconds(5100)..<Duration.milliseconds(5700),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(5700))
+            )
+        )
+
+        // 2. Same scenario when successor B is a closed completed statement (not emitted):
+        //    removing B must still preserve B's lower bound so A cannot reuse [4.5, 5.1).
+        var detector2 = QuestionDetector()
+        XCTAssertTrue(
+            detector2.ingestAudioActivityBatch(
+                range: Duration.zero..<Duration.milliseconds(4500),
+                isSpeechActive: true,
+                at: origin.advanced(by: .milliseconds(4500))
+            ).isEmpty
+        )
+        XCTAssertNil(detector2.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(4550))))
+        XCTAssertNil(
+            detector2.ingestFinal(
+                TranscriptSegment(
+                    text: "ありがとうございます。",
+                    range: Duration.milliseconds(2700)..<Duration.milliseconds(4500)
+                ),
+                at: origin.advanced(by: .milliseconds(4600))
+            )
+        )
+        XCTAssertTrue(
+            detector2.ingestAudioActivityBatch(
+                range: Duration.milliseconds(4500)..<Duration.seconds(5),
+                isSpeechActive: false,
+                at: origin.advanced(by: .seconds(5))
+            ).isEmpty
+        )
+        XCTAssertTrue(
+            detector2.ingestAudioActivityBatch(
+                range: Duration.seconds(5)..<Duration.milliseconds(5100),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(5100))
+            ).isEmpty
+        )
+
+        // 3. Out-of-order late arrival of A [0, 2) AFTER B [2.7, 4.5) has already emitted
+        //    under continuous activity [0, 4.5) must also respect B's boundary (2.7s).
+        var detector3 = QuestionDetector()
+        XCTAssertTrue(
+            detector3.ingestAudioActivityBatch(
+                range: Duration.zero..<Duration.milliseconds(4500),
+                isSpeechActive: true,
+                at: origin.advanced(by: .milliseconds(4500))
+            ).isEmpty
+        )
+        XCTAssertNil(detector3.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4600))))
+        let emittedB3 = detector3.ingestAudioActivityBatch(
+            range: Duration.milliseconds(4500)..<Duration.seconds(5),
+            isSpeechActive: false,
+            at: origin.advanced(by: .seconds(5))
+        )
+        XCTAssertEqual(emittedB3.map(\.segment), [questionB])
+        XCTAssertNil(detector3.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(5050))))
+        XCTAssertTrue(
+            detector3.ingestAudioActivityBatch(
+                range: Duration.seconds(5)..<Duration.milliseconds(5100),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(5100))
+            ).isEmpty
+        )
+
+        // 4. Preserving B's boundary (2.7s) blocks post-B silence [4.5, 5.1) while still allowing
+        //    A's own genuine delayed intervening silence [2.0, 2.7) to qualify A.
+        var detector4 = QuestionDetector()
+        XCTAssertTrue(
+            detector4.ingestAudioActivityBatch(
+                range: Duration.zero..<Duration.seconds(2),
+                isSpeechActive: true,
+                at: origin.advanced(by: .seconds(2))
+            ).isEmpty
+        )
+        XCTAssertTrue(
+            detector4.ingestAudioActivityBatch(
+                range: Duration.milliseconds(2700)..<Duration.milliseconds(4500),
+                isSpeechActive: true,
+                at: origin.advanced(by: .milliseconds(4500))
+            ).isEmpty
+        )
+        XCTAssertNil(detector4.ingestFinal(questionA, at: origin.advanced(by: .milliseconds(4550))))
+        XCTAssertNil(detector4.ingestFinal(questionB, at: origin.advanced(by: .milliseconds(4600))))
+
+        let emittedB4 = detector4.ingestAudioActivityBatch(
+            range: Duration.milliseconds(4500)..<Duration.seconds(5),
+            isSpeechActive: false,
+            at: origin.advanced(by: .seconds(5))
+        )
+        XCTAssertEqual(emittedB4.map(\.segment), [questionB])
+
+        XCTAssertTrue(
+            detector4.ingestAudioActivityBatch(
+                range: Duration.seconds(5)..<Duration.milliseconds(5100),
+                isSpeechActive: false,
+                at: origin.advanced(by: .milliseconds(5100))
+            ).isEmpty
+        )
+
+        let emittedA4 = detector4.ingestAudioActivityBatch(
+            range: Duration.seconds(2)..<Duration.milliseconds(2700),
+            isSpeechActive: false,
+            observedAt: origin.advanced(by: .milliseconds(2700)),
+            detectedAt: origin.advanced(by: .milliseconds(5200))
+        )
+        XCTAssertEqual(emittedA4.map(\.segment), [questionA])
+        XCTAssertEqual(emittedA4.first?.speechEnd, origin.advanced(by: .seconds(2)))
+    }
 }
