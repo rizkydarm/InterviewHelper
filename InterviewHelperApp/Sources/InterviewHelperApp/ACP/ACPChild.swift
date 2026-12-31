@@ -134,9 +134,14 @@ protocol ACPChildFactory: Sendable {
 
 struct LiveACPChildFactory: ACPChildFactory {
     let discovery: ACPExecutableDiscovery
+    let beforeStdoutCapture: (@Sendable () -> Void)?
 
-    init(discovery: ACPExecutableDiscovery = ACPExecutableDiscovery()) {
+    init(
+        discovery: ACPExecutableDiscovery = ACPExecutableDiscovery(),
+        beforeStdoutCapture: (@Sendable () -> Void)? = nil
+    ) {
         self.discovery = discovery
+        self.beforeStdoutCapture = beforeStdoutCapture
     }
 
     func resolveExecutable(preferredPath: String?) -> String? {
@@ -157,7 +162,11 @@ struct LiveACPChildFactory: ACPChildFactory {
         }
 
         do {
-            let child = try LiveACPChild(executablePath: executablePath, workingDirectoryURL: dirURL)
+            let child = try LiveACPChild(
+                executablePath: executablePath,
+                workingDirectoryURL: dirURL,
+                beforeStdoutCapture: beforeStdoutCapture
+            )
             return ACPChildSpawnResult(child: child, workingDirectoryPath: dirURL.path)
         } catch {
             try? FileManager.default.removeItem(at: dirURL)
@@ -168,12 +177,23 @@ struct LiveACPChildFactory: ACPChildFactory {
 
 /// Manages a single `agy acp` `Process` with dedicated pipes and an empty working directory.
 /// Safety invariant for `@unchecked Sendable`: mutable lifecycle state is guarded by `lock`,
-/// and stdin writes/closure are serialized on `stdinQueue`.
+/// stdin writes/closure are serialized on `stdinQueue`, and nonblocking stdout drains are
+/// serialized against dispatch epoch advancement via `ioOrderLock` (lock order: `ioOrderLock` ->
+/// `lock` / `WriteGate.lock` -> `clock.lock`).
 final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
     let events: AsyncStream<ACPChildEvent>
 
+    private static let maxSingleDrainBytes = 1024 * 1024
+
+    private struct StdoutDrainResult {
+        let data: Data
+        let sawEOF: Bool
+        let overflowed: Bool
+    }
+
     private struct State {
         var stdoutEOF = false
+        var stdoutClosed = false
         var exitStatus: Int32? = nil
         var terminated = false
         var streamFinished = false
@@ -188,7 +208,9 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
     private let wakePipe: Pipe
     private let workingDirectoryURL: URL
     private let continuation: AsyncStream<ACPChildEvent>.Continuation
+    private let beforeStdoutCapture: (@Sendable () -> Void)?
     private let clock = ACPDispatchClock()
+    private let ioOrderLock = NSLock()
     private let lock = NSLock()
     private let stdinQueue = DispatchQueue(label: "com.interviewnotehelper.acp.stdin", qos: .userInitiated)
     private let lifecycleQueue = DispatchQueue(label: "com.interviewnotehelper.acp.lifecycle", qos: .utility)
@@ -202,11 +224,16 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         process.processIdentifier
     }
 
-    init(executablePath: String, workingDirectoryURL: URL) throws {
+    init(
+        executablePath: String,
+        workingDirectoryURL: URL,
+        beforeStdoutCapture: (@Sendable () -> Void)? = nil
+    ) throws {
         let (stream, continuation) = AsyncStream<ACPChildEvent>.makeStream()
         self.events = stream
         self.continuation = continuation
         self.workingDirectoryURL = workingDirectoryURL
+        self.beforeStdoutCapture = beforeStdoutCapture
 
         let process = Process()
         let stdinPipe = Pipe()
@@ -223,6 +250,7 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         process.standardError = stderrPipe
 
         Self.configureNonBlocking(stdinPipe.fileHandleForWriting.fileDescriptor)
+        Self.configureNonBlocking(stdoutPipe.fileHandleForReading.fileDescriptor)
         Self.configureNonBlocking(wakePipe.fileHandleForReading.fileDescriptor)
         Self.configureNonBlocking(wakePipe.fileHandleForWriting.fileDescriptor)
 
@@ -232,12 +260,9 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         self.stderrPipe = stderrPipe
         self.wakePipe = wakePipe
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            // Sample the dispatch clock at capture before reading/enqueueing so stdout already
-            // readable prior to a prompt dispatch can never inherit the later prompt's epoch.
-            let captureEpoch = self?.clock.currentEpoch() ?? 0
-            let data = handle.availableData
-            self?.handleStdoutRead(data, captureEpoch: captureEpoch, handle: handle)
+        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] _ in
+            self?.beforeStdoutCapture?()
+            self?.handleStdoutReadable()
         }
 
         // Drain stderr separately and discard all content.
@@ -288,17 +313,38 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
                     continuation.resume(throwing: MatchTransportError.processFailed)
                     return
                 }
+
+                self.ioOrderLock.lock()
                 let canWrite = self.withLock { state in
                     !state.terminated && !state.stdinClosed
                 }
                 guard canWrite else {
+                    self.ioOrderLock.unlock()
                     continuation.resume(throwing: MatchTransportError.processFailed)
                     return
                 }
-                guard shouldSend() else {
+
+                // Serialize a nonblocking drain of any already-readable stdout bytes with capture
+                // and dispatch so pending pipe bytes are always emitted under the prior epoch
+                // (ahead of post-dispatch output) before the dispatch epoch advances.
+                let priorEpoch = self.clock.currentEpoch()
+                let pending = self.drainStdoutNonBlockingLocked()
+                if pending.sawEOF || pending.overflowed {
+                    self.emitDrainedStdoutLocked(pending, captureEpoch: priorEpoch)
+                    self.ioOrderLock.unlock()
+                    continuation.resume(throwing: MatchTransportError.processFailed)
+                    return
+                }
+
+                let allowed = shouldSend()
+                self.emitDrainedStdoutLocked(pending, captureEpoch: priorEpoch)
+                self.ioOrderLock.unlock()
+
+                guard allowed else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
+
                 do {
                     try self.writeAllInterruptible(data)
                     continuation.resume()
@@ -356,7 +402,7 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
 
         await closeStdinSerialized()
         closeWakePipe()
-        try? stdoutPipe.fileHandleForReading.close()
+        closeStdoutProtected()
         try? stderrPipe.fileHandleForReading.close()
 
         try? FileManager.default.removeItem(at: workingDirectoryURL)
@@ -489,36 +535,122 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         }
     }
 
-    private func handleStdoutRead(_ data: Data, captureEpoch: UInt64, handle: FileHandle) {
-        if !data.isEmpty {
+    private func handleStdoutReadable() {
+        ioOrderLock.lock()
+        let captureEpoch = clock.currentEpoch()
+        let drained = drainStdoutNonBlockingLocked()
+        emitDrainedStdoutLocked(drained, captureEpoch: captureEpoch)
+        ioOrderLock.unlock()
+    }
+
+    /// Drains all currently readable bytes from the nonblocking stdout pipe without blocking.
+    /// Must be called while holding `ioOrderLock`.
+    private func drainStdoutNonBlockingLocked() -> StdoutDrainResult {
+        let canRead = withLock { state in
+            !state.terminated && !state.streamFinished && !state.stdoutClosed && !state.stdoutEOF
+        }
+        guard canRead else {
+            return StdoutDrainResult(data: Data(), sawEOF: false, overflowed: false)
+        }
+
+        let fd = stdoutPipe.fileHandleForReading.fileDescriptor
+        guard fd >= 0 else {
+            return StdoutDrainResult(data: Data(), sawEOF: false, overflowed: false)
+        }
+
+        var collected = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var sawEOF = false
+        var overflowed = false
+
+        while collected.count < Self.maxSingleDrainBytes {
+            let maxToRead = min(buffer.count, Self.maxSingleDrainBytes - collected.count)
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer -> Int in
+                guard let baseAddress = rawBuffer.baseAddress else { return 0 }
+                #if canImport(Darwin)
+                return Darwin.read(fd, baseAddress, maxToRead)
+                #elseif canImport(Glibc)
+                return Glibc.read(fd, baseAddress, maxToRead)
+                #else
+                return -1
+                #endif
+            }
+
+            if bytesRead > 0 {
+                collected.append(contentsOf: buffer[0..<bytesRead])
+                if collected.count >= Self.maxSingleDrainBytes {
+                    overflowed = true
+                    break
+                }
+                continue
+            }
+
+            if bytesRead == 0 {
+                sawEOF = true
+                break
+            }
+
+            let err = errno
+            if err == EINTR {
+                continue
+            }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                break
+            }
+            sawEOF = true
+            break
+        }
+
+        return StdoutDrainResult(data: collected, sawEOF: sawEOF, overflowed: overflowed)
+    }
+
+    /// Emits drained stdout bytes and EOF state into `AsyncStream` while `ioOrderLock` is still held,
+    /// guaranteeing FIFO order in `AsyncStream` matches dispatch epoch order.
+    private func emitDrainedStdoutLocked(_ drained: StdoutDrainResult, captureEpoch: UInt64) {
+        if !drained.data.isEmpty {
             let canEmit = withLock { state in
                 !state.terminated && !state.streamFinished
             }
             if canEmit {
-                continuation.yield(.stdout(data, captureEpoch: captureEpoch))
+                continuation.yield(.stdout(drained.data, captureEpoch: captureEpoch))
             }
-            return
         }
 
-        handle.readabilityHandler = nil
-        try? handle.close()
-
-        let exitToEmit = withLock { state -> Int32? in
-            state.stdoutEOF = true
-            guard !state.streamFinished else {
+        if drained.sawEOF {
+            let exitToEmit = withLock { state -> Int32? in
+                state.stdoutEOF = true
+                guard !state.streamFinished else {
+                    return nil
+                }
+                if let status = state.exitStatus {
+                    state.streamFinished = true
+                    return status
+                }
                 return nil
             }
-            if let status = state.exitStatus {
-                state.streamFinished = true
-                return status
+            if let exitToEmit {
+                continuation.yield(.exited(exitToEmit))
+                continuation.finish()
             }
-            return nil
+            lifecycleQueue.async { [weak self] in
+                guard let self else { return }
+                self.stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                self.closeStdoutProtected()
+            }
         }
+    }
 
-        if let exitToEmit {
-            continuation.yield(.exited(exitToEmit))
-            continuation.finish()
+    private func closeStdoutProtected() {
+        ioOrderLock.lock()
+        let shouldClose = withLock { state -> Bool in
+            guard !state.stdoutClosed else { return false }
+            state.stdoutClosed = true
+            return true
         }
+        if shouldClose {
+            try? stdoutPipe.fileHandleForReading.close()
+        }
+        ioOrderLock.unlock()
     }
 
     private func handleProcessExit(status: Int32) {
@@ -567,7 +699,7 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
 
         guard let codeToEmit else { return }
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        try? stdoutPipe.fileHandleForReading.close()
+        closeStdoutProtected()
         continuation.yield(.exited(codeToEmit))
         continuation.finish()
     }
