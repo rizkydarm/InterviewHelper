@@ -160,3 +160,11 @@ Reviewed `main` at `23e425459208efd53dccef1394f9ce23b0f99a6b`. Linux and macOS c
 **Closure test.** Trigger A between the final drain and the syscall, confirm readability there, then require retirement and recovery. A conservative fix is to drain again under the same lock after the final write and before epoch commit. Preserve the prior epoch on those bytes, including partial frames. This may reject an immediate untagged B reply, so test that tradeoff too.
 
 **Evidence.** A Linux two-pipe model with a separate child process retired 100/100 pre-drain trials, accepted A’s ID in 100/100 forced gap trials and retired 100/100 with the extra drain. Swift was unavailable locally. [PR #34 checks](https://github.com/rizkydarm/InterviewHelper/pull/34/checks) and [merged Linux CI](https://github.com/rizkydarm/InterviewHelper/actions/runs/53014526480) passed. The [merged macOS run](https://github.com/rizkydarm/InterviewHelper/actions/runs/53014526432) passed the app tests and was still in progress at review time.
+
+## Re-review round 8 · P1-10 · `1bec448`
+
+**APPROVE · M2 closed.** PR #35 closes the round 7 race. After the final stdin write, the writer drains stdout and queues the bytes under A’s epoch before committing B’s epoch and releasing `ioOrderLock` (`ACPChild.swift:533–578,640–645`). A split frame keeps its first byte’s epoch, so the client retires the child before A’s untagged selection can reach B’s reducer (`ACPFrames.swift:240–245,287–290`, `ACPClient.swift:112–122,1161–1175`).
+
+**Regression coverage.** Tests 2A–2B confirm readability between the drain and write, then require rejection and recovery for complete and split frames. Test 2C documents the cost. An immediate untagged B reply caught by the drain also triggers recovery. Test 2D ignores explicitly tagged A output and accepts B on the same child (`ACPClientTests.swift:3761–4140`).
+
+**Evidence.** In a Linux two-pipe model, the old ordering accepted A’s ID in 100/100 trials per frame shape. The fix rejected all 200. Swift was unavailable locally. Merged [Linux CI](https://github.com/rizkydarm/InterviewHelper/actions/runs/53020813951) and [macOS build and app tests](https://github.com/rizkydarm/InterviewHelper/actions/runs/53020813879) passed. Manual Mac acceptance remains separate.
