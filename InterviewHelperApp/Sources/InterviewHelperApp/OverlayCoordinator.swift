@@ -129,6 +129,34 @@ final class OverlayCoordinator: OverlaySurface {
         state.importMessages
     }
 
+    var transcriptionProvider: TranscriptionProviderKind {
+        state.transcriptionProvider
+    }
+
+    var activeTranscriptionProvider: TranscriptionProviderKind? {
+        state.activeTranscriptionProvider
+    }
+
+    var transcriptionFallbackReason: String? {
+        state.transcriptionFallbackReason
+    }
+
+    var tinyASRModelStatus: String? {
+        state.tinyASRModelStatus
+    }
+
+    var tinyASRDownloadProgress: Double? {
+        state.tinyASRDownloadProgress
+    }
+
+    var tinyASRDownloadSizeBytes: Int64? {
+        state.tinyASRDownloadSizeBytes
+    }
+
+    var tinyASRCanDelete: Bool {
+        state.tinyASRCanDelete
+    }
+
     var isNoHit: Bool {
         if case .empty(_, let noHit) = state.content {
             return noHit
@@ -324,6 +352,13 @@ final class OverlayCoordinator: OverlaySurface {
         send(.setTextSize(.small))
     }
 
+    func setTranscriptionProvider(_ provider: TranscriptionProviderKind) {
+        guard provider != state.transcriptionProvider else {
+            return
+        }
+        send(.setTranscriptionProvider(provider))
+    }
+
     // MARK: - Standalone Fictional Fixture Reducer (pre-P1-06)
 
     private func applyFixtureAction(_ action: OverlayAction) {
@@ -355,7 +390,9 @@ final class OverlayCoordinator: OverlaySurface {
             } else {
                 render(copyState(search: .some(nil)))
             }
-        case .start, .stop, .importNotes, .chooseCLI, .resetCLI:
+        case .setTranscriptionProvider(let provider):
+            render(copyState(transcriptionProvider: provider))
+        case .start, .stop, .importNotes, .chooseCLI, .resetCLI, .downloadTinyASRModel, .deleteTinyASRModel:
             break
         }
     }
@@ -435,7 +472,8 @@ final class OverlayCoordinator: OverlaySurface {
         content: OverlayContent? = nil,
         search: SearchState?? = nil,
         isTranscriptVisible: Bool? = nil,
-        textSize: OverlayTextSize? = nil
+        textSize: OverlayTextSize? = nil,
+        transcriptionProvider: TranscriptionProviderKind? = nil
     ) -> OverlayState {
         OverlayState(
             content: content ?? state.content,
@@ -445,7 +483,14 @@ final class OverlayCoordinator: OverlaySurface {
             textSize: textSize ?? state.textSize,
             audioStatus: state.audioStatus,
             acpStatus: state.acpStatus,
-            importMessages: state.importMessages
+            importMessages: state.importMessages,
+            transcriptionProvider: transcriptionProvider ?? state.transcriptionProvider,
+            activeTranscriptionProvider: state.activeTranscriptionProvider,
+            transcriptionFallbackReason: state.transcriptionFallbackReason,
+            tinyASRModelStatus: state.tinyASRModelStatus,
+            tinyASRDownloadProgress: state.tinyASRDownloadProgress,
+            tinyASRDownloadSizeBytes: state.tinyASRDownloadSizeBytes,
+            tinyASRCanDelete: state.tinyASRCanDelete
         )
     }
 

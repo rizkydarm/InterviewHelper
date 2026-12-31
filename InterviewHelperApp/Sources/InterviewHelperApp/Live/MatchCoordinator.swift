@@ -124,6 +124,12 @@ final class MatchCoordinator {
             handleSetTranscriptVisible(visible)
         case .setTextSize(let size):
             handleSetTextSize(size)
+        case .setTranscriptionProvider(let provider):
+            handleSetTranscriptionProvider(provider)
+        case .downloadTinyASRModel:
+            handleDownloadTinyASRModel()
+        case .deleteTinyASRModel:
+            handleDeleteTinyASRModel()
         case .queryChanged(let query):
             handleQueryChanged(query)
         case .chooseResult(let version, let id):
@@ -1045,7 +1051,8 @@ final class MatchCoordinator {
         currentSettings = AppSettings(
             isTranscriptVisible: currentSettings.isTranscriptVisible,
             textSize: currentSettings.textSize,
-            cliPath: newPath
+            cliPath: newPath,
+            transcriptionProvider: currentSettings.transcriptionProvider
         )
         settings.save(currentSettings)
 
@@ -1066,7 +1073,8 @@ final class MatchCoordinator {
         currentSettings = AppSettings(
             isTranscriptVisible: visible,
             textSize: currentSettings.textSize,
-            cliPath: currentSettings.cliPath
+            cliPath: currentSettings.cliPath,
+            transcriptionProvider: currentSettings.transcriptionProvider
         )
         settings.save(currentSettings)
         renderCurrentState()
@@ -1079,9 +1087,34 @@ final class MatchCoordinator {
         currentSettings = AppSettings(
             isTranscriptVisible: currentSettings.isTranscriptVisible,
             textSize: size,
-            cliPath: currentSettings.cliPath
+            cliPath: currentSettings.cliPath,
+            transcriptionProvider: currentSettings.transcriptionProvider
         )
         settings.save(currentSettings)
+        renderCurrentState()
+    }
+
+    private func handleSetTranscriptionProvider(_ provider: TranscriptionProviderKind) {
+        guard currentSettings.transcriptionProvider != provider else {
+            return
+        }
+        currentSettings = AppSettings(
+            isTranscriptVisible: currentSettings.isTranscriptVisible,
+            textSize: currentSettings.textSize,
+            cliPath: currentSettings.cliPath,
+            transcriptionProvider: provider
+        )
+        settings.save(currentSettings)
+        renderCurrentState()
+    }
+
+    private func handleDownloadTinyASRModel() {
+        // Explicit model download wiring connects to the pinned manifest in Phase 2 integration.
+        renderCurrentState()
+    }
+
+    private func handleDeleteTinyASRModel() {
+        // Explicit model removal is deferred while an active session uses the model.
         renderCurrentState()
     }
 
@@ -1106,7 +1139,8 @@ final class MatchCoordinator {
             textSize: currentSettings.textSize,
             audioStatus: DisplayProjection.formatAudioStatus(latestAudioStatus),
             acpStatus: DisplayProjection.formatACPStatus(latestACPStatus),
-            importMessages: importMessages
+            importMessages: importMessages,
+            transcriptionProvider: currentSettings.transcriptionProvider
         )
         lastRenderedState = state
         surface.render(state)

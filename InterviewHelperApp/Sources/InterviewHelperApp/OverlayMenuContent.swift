@@ -1,4 +1,5 @@
 import AppKit
+import NoteCore
 import SwiftUI
 
 struct OverlayMenuContent: View {
@@ -9,6 +10,15 @@ struct OverlayMenuContent: View {
             get: { coordinator.textSize },
             set: { newValue in
                 coordinator.setTextSize(newValue)
+            }
+        )
+    }
+
+    private var transcriptionProviderBinding: Binding<TranscriptionProviderKind> {
+        Binding(
+            get: { coordinator.transcriptionProvider },
+            set: { newValue in
+                coordinator.setTranscriptionProvider(newValue)
             }
         )
     }
@@ -64,6 +74,54 @@ struct OverlayMenuContent: View {
                     Text(message)
                 }
             }
+        }
+
+        Divider()
+
+        Menu("Transcription") {
+            Picker("Provider", selection: transcriptionProviderBinding) {
+                ForEach(TranscriptionProviderKind.allCases) { provider in
+                    Text(provider.displayName).tag(provider)
+                }
+            }
+            .pickerStyle(.inline)
+
+            Text("Changes apply at next session start.")
+
+            if let active = coordinator.activeTranscriptionProvider,
+               let fallbackReason = coordinator.transcriptionFallbackReason,
+               !fallbackReason.isEmpty {
+                Divider()
+                Text("Active: \(active.displayName) (fallback)")
+                Text(fallbackReason)
+            }
+
+            Divider()
+
+            if let sizeBytes = coordinator.tinyASRDownloadSizeBytes {
+                Text("tinyASR model size: \(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file))")
+            }
+
+            if let progress = coordinator.tinyASRDownloadProgress {
+                let pct = Int((min(max(progress, 0.0), 1.0) * 100.0).rounded())
+                Text("tinyASR download: \(pct)%")
+            }
+
+            if let status = coordinator.tinyASRModelStatus, !status.isEmpty {
+                Text("tinyASR status: \(status)")
+            } else {
+                Text("tinyASR status: Not downloaded")
+            }
+
+            Button("Download tinyASR Model") {
+                coordinator.send(.downloadTinyASRModel)
+            }
+            .disabled(coordinator.tinyASRDownloadProgress != nil)
+
+            Button("Delete tinyASR Model") {
+                coordinator.send(.deleteTinyASRModel)
+            }
+            .disabled(!coordinator.tinyASRCanDelete || coordinator.state.isRunning)
         }
 
         Divider()

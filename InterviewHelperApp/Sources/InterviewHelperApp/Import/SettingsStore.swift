@@ -1,18 +1,22 @@
 import Foundation
+import NoteCore
 
 struct AppSettings: Sendable, Equatable {
     let isTranscriptVisible: Bool
     let textSize: OverlayTextSize
     let cliPath: String?
+    let transcriptionProvider: TranscriptionProviderKind
 
     init(
         isTranscriptVisible: Bool,
         textSize: OverlayTextSize,
-        cliPath: String?
+        cliPath: String?,
+        transcriptionProvider: TranscriptionProviderKind = .apple
     ) {
         self.isTranscriptVisible = isTranscriptVisible
         self.textSize = textSize
         self.cliPath = cliPath
+        self.transcriptionProvider = transcriptionProvider
     }
 }
 
@@ -27,6 +31,7 @@ final class DefaultsSettingsStore: SettingsStore {
     static let transcriptVisibleKey = "isTranscriptVisible"
     static let textSizeKey = "textSize"
     static let cliPathKey = "cliPath"
+    static let transcriptionProviderKey = "transcriptionProvider"
 
     private let defaults: UserDefaults
 
@@ -61,16 +66,26 @@ final class DefaultsSettingsStore: SettingsStore {
             cliPath = nil
         }
 
+        let transcriptionProvider: TranscriptionProviderKind
+        if let rawProvider = defaults.string(forKey: Self.transcriptionProviderKey),
+           let parsedProvider = TranscriptionProviderKind(rawValue: rawProvider) {
+            transcriptionProvider = parsedProvider
+        } else {
+            transcriptionProvider = .apple
+        }
+
         return AppSettings(
             isTranscriptVisible: isTranscriptVisible,
             textSize: textSize,
-            cliPath: cliPath
+            cliPath: cliPath,
+            transcriptionProvider: transcriptionProvider
         )
     }
 
     func save(_ settings: AppSettings) {
         defaults.set(settings.isTranscriptVisible, forKey: Self.transcriptVisibleKey)
         defaults.set(settings.textSize.rawValue, forKey: Self.textSizeKey)
+        defaults.set(settings.transcriptionProvider.rawValue, forKey: Self.transcriptionProviderKey)
 
         if let rawPath = settings.cliPath,
            let validated = Self.validatedCLIPath(rawPath) {
