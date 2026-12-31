@@ -211,12 +211,12 @@ final class OverlayCoordinator: OverlaySurface {
         self.state = state
 
         if !wasSearchActive && isSearchActive {
-            // Search just opened: keep the currently visible panel frozen behind search.
+            // Search just opened: capture the currently visible content once and hold it frozen.
             wasSearchActive = true
             displayedContent = previousState.content
         } else if wasSearchActive && isSearchActive {
-            // Search remains active: keep the visible panel frozen behind search.
-            displayedContent = previousState.content
+            // Search remains active: preserve the content captured on open so edits or
+            // visibility toggles never reveal a buffered match early.
         } else if wasSearchActive && !isSearchActive {
             // Search dismissed: always render the incoming state so resets
             // (Stop, revoke, note replacement) cannot be overwritten by buffered state.

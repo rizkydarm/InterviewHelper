@@ -574,28 +574,59 @@ final class CaptureSessionStopRelay<Target: AnyObject & Sendable>: @unchecked Se
     }
 }
 
+// MARK: - Single-Shot Analyzer Teardown Owner
+
+/// Single teardown owner shared across prepared context and capture session layers so the
+/// underlying analyzer is cancelled strictly once regardless of which layer tears down first.
+final class AnalyzerTeardownOwner: @unchecked Sendable {
+    private let hasCancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let cancelAction: @Sendable () async -> Void
+
+    init(cancelAction: @escaping @Sendable () async -> Void) {
+        self.cancelAction = cancelAction
+    }
+
+    func cancelIfNeeded() async {
+        let shouldCancel = hasCancelled.withLock { alreadyCancelled -> Bool in
+            guard !alreadyCancelled else {
+                return false
+            }
+            alreadyCancelled = true
+            return true
+        }
+        guard shouldCancel else {
+            return
+        }
+        await cancelAction()
+    }
+}
+
 // MARK: - Live macOS 26 ScreenCaptureKit + SpeechAnalyzer Backend
 
 /// Concurrency invariant (`@unchecked Sendable`):
 /// - Holds immutable references to `SpeechTranscriber`, `SpeechAnalyzer`, and `AVAudioFormat`
-///   transferred once from preparation to capture session start or cancelled once on teardown.
+///   transferred once from preparation to capture session start or cancelled once via
+///   `analyzerTeardown`.
 private final class LivePreparedTranscriptionContext: PreparedTranscriptionContext, @unchecked Sendable {
     let transcriber: SpeechTranscriber
     let analyzer: SpeechAnalyzer
     let analyzerFormat: AVAudioFormat
+    let analyzerTeardown: AnalyzerTeardownOwner
 
     init(
         transcriber: SpeechTranscriber,
         analyzer: SpeechAnalyzer,
-        analyzerFormat: AVAudioFormat
+        analyzerFormat: AVAudioFormat,
+        analyzerTeardown: AnalyzerTeardownOwner
     ) {
         self.transcriber = transcriber
         self.analyzer = analyzer
         self.analyzerFormat = analyzerFormat
+        self.analyzerTeardown = analyzerTeardown
     }
 
     func cancel() async {
-        await analyzer.cancelAndFinishNow()
+        await analyzerTeardown.cancelIfNeeded()
     }
 }
 
@@ -616,7 +647,7 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
     private let stream: SCStream
     private let proxy: ScreenCaptureAudioOutputProxy
     private let bridge: AudioInputBridge
-    private let analyzer: SpeechAnalyzer
+    private let analyzerTeardown: AnalyzerTeardownOwner
     private let stopRelay: CaptureSessionStopRelay<LiveAudioCaptureSession>
     private let lock: OSAllocatedUnfairLock<State>
 
@@ -624,7 +655,7 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
         stream: SCStream,
         proxy: ScreenCaptureAudioOutputProxy,
         bridge: AudioInputBridge,
-        analyzer: SpeechAnalyzer,
+        analyzerTeardown: AnalyzerTeardownOwner,
         stopRelay: CaptureSessionStopRelay<LiveAudioCaptureSession>,
         signals: AsyncStream<LiveTranscriptSignal>,
         signalContinuation: AsyncStream<LiveTranscriptSignal>.Continuation
@@ -632,7 +663,7 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
         self.stream = stream
         self.proxy = proxy
         self.bridge = bridge
-        self.analyzer = analyzer
+        self.analyzerTeardown = analyzerTeardown
         self.stopRelay = stopRelay
         self.signals = signals
         self.lock = OSAllocatedUnfairLock(
@@ -718,8 +749,8 @@ private final class LiveAudioCaptureSession: AudioCaptureSession, @unchecked Sen
         // 2. Close AudioInputBridge to finish AnalyzerInput stream and discard buffers/converter.
         bridge.close()
 
-        // 3. Cancel and finish SpeechAnalyzer work immediately.
-        await analyzer.cancelAndFinishNow()
+        // 3. Cancel and finish SpeechAnalyzer work once via the shared teardown owner.
+        await analyzerTeardown.cancelIfNeeded()
 
         // 4. Cancel and drain internal forwarding tasks.
         snapshot.bridgeTask?.cancel()
@@ -881,10 +912,14 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
             throw AudioFailure.analysis
         }
 
+        let analyzerTeardown = AnalyzerTeardownOwner {
+            await analyzer.cancelAndFinishNow()
+        }
         return LivePreparedTranscriptionContext(
             transcriber: transcriber,
             analyzer: analyzer,
-            analyzerFormat: analyzerFormat
+            analyzerFormat: analyzerFormat,
+            analyzerTeardown: analyzerTeardown
         )
     }
 
@@ -970,7 +1005,7 @@ private struct LiveAudioPipelineBackend: AudioPipelineBackend {
             stream: stream,
             proxy: proxy,
             bridge: bridge,
-            analyzer: context.analyzer,
+            analyzerTeardown: context.analyzerTeardown,
             stopRelay: stopRelay,
             signals: signalStream,
             signalContinuation: signalContinuation

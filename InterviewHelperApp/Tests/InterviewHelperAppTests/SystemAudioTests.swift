@@ -901,4 +901,103 @@ final class SystemAudioTests: XCTestCase {
         let r3 = await iter4.next()
         XCTAssertEqual(r3, .status(.stopped))
     }
+
+    func testM7SingleTeardownOwnerCancelsAnalyzerOnceAcrossPreparedAndSessionOnStartupFailure() async throws {
+        final class SharedAnalyzerCounter: @unchecked Sendable {
+            private let lock = OSAllocatedUnfairLock<Int>(initialState: 0)
+            var count: Int { lock.withLock { $0 } }
+            func increment() { lock.withLock { $0 += 1 } }
+        }
+
+        final class SharedPreparedContext: PreparedTranscriptionContext, @unchecked Sendable {
+            let teardown: AnalyzerTeardownOwner
+            init(teardown: AnalyzerTeardownOwner) {
+                self.teardown = teardown
+            }
+            func cancel() async {
+                await teardown.cancelIfNeeded()
+            }
+        }
+
+        final class SharedCaptureSession: AudioCaptureSession, @unchecked Sendable {
+            let signals: AsyncStream<LiveTranscriptSignal>
+            private let teardown: AnalyzerTeardownOwner
+            init(teardown: AnalyzerTeardownOwner) {
+                self.teardown = teardown
+                let (stream, continuation) = AsyncStream.makeStream(of: LiveTranscriptSignal.self)
+                continuation.finish()
+                self.signals = stream
+            }
+            func stop() async {
+                await teardown.cancelIfNeeded()
+            }
+        }
+
+        final class StartupFailingBackend: AudioPipelineBackend, @unchecked Sendable {
+            private struct Box {
+                var startError: Error?
+                var counters: [UInt64: SharedAnalyzerCounter] = [:]
+            }
+
+            private let lock = OSAllocatedUnfairLock<Box>(initialState: Box())
+
+            func setStartError(_ error: Error?) {
+                lock.withLock { $0.startError = error }
+            }
+
+            func cancelCount(for generation: UInt64) -> Int? {
+                lock.withLock { $0.counters[generation]?.count }
+            }
+
+            func checkSystemAudioPermission() async -> AudioPermissionCheckResult { .granted }
+            func requestSystemAudioPermission() async -> Bool { true }
+            func checkSpeechPermission() async -> AudioPermissionCheckResult { .granted }
+            func requestSpeechPermission() async -> Bool { true }
+
+            func prepareTranscriptionAndAssets(
+                generation: UInt64,
+                onStatus: @escaping @Sendable (AudioStatus) -> Void
+            ) async throws -> any PreparedTranscriptionContext {
+                let counter = SharedAnalyzerCounter()
+                lock.withLock { $0.counters[generation] = counter }
+                let teardown = AnalyzerTeardownOwner {
+                    counter.increment()
+                }
+                return SharedPreparedContext(teardown: teardown)
+            }
+
+            func startCaptureSession(
+                generation: UInt64,
+                prepared: any PreparedTranscriptionContext
+            ) async throws -> any AudioCaptureSession {
+                guard let context = prepared as? SharedPreparedContext else {
+                    throw AudioFailure.analysis
+                }
+                // Mirror production backend: call session.stop() before throwing on startup failure.
+                let session = SharedCaptureSession(teardown: context.teardown)
+                await session.stop()
+                if let error = lock.withLock({ $0.startError }) {
+                    throw error
+                }
+                throw AudioFailure.capture
+            }
+        }
+
+        let backend = StartupFailingBackend()
+        let service = SystemAudioService(backend: backend)
+
+        // 1. Typed AudioFailure during start: session.stop() and service prepared.cancel() share one owner.
+        backend.setStartError(AudioFailure.capture)
+        let stream1 = await service.start(generation: 1)
+        let events1 = await collectAllEvents(from: stream1)
+        XCTAssertEqual(events1, [.status(.checking), .status(.failed(.capture))])
+        XCTAssertEqual(backend.cancelCount(for: 1), 1)
+
+        // 2. Unexpected CancellationError during start: still exactly one analyzer cancellation.
+        backend.setStartError(CancellationError())
+        let stream2 = await service.start(generation: 2)
+        let events2 = await collectAllEvents(from: stream2)
+        XCTAssertEqual(events2, [.status(.checking), .status(.failed(.capture))])
+        XCTAssertEqual(backend.cancelCount(for: 2), 1)
+    }
 }
