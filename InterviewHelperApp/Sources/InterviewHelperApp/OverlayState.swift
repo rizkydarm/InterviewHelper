@@ -87,6 +87,47 @@ struct OverlayState: Sendable, Equatable {
     let audioStatus: String?
     let acpStatus: String?
     let importMessages: [String]
+    let transcriptionProvider: TranscriptionProviderKind
+    let activeTranscriptionProvider: TranscriptionProviderKind?
+    let transcriptionFallbackReason: String?
+    let tinyASRModelStatus: String?
+    let tinyASRDownloadProgress: Double?
+    let tinyASRDownloadSizeBytes: Int64?
+    let tinyASRCanDelete: Bool
+
+    init(
+        content: OverlayContent,
+        search: SearchState?,
+        isRunning: Bool,
+        isTranscriptVisible: Bool,
+        textSize: OverlayTextSize,
+        audioStatus: String?,
+        acpStatus: String?,
+        importMessages: [String],
+        transcriptionProvider: TranscriptionProviderKind = .apple,
+        activeTranscriptionProvider: TranscriptionProviderKind? = nil,
+        transcriptionFallbackReason: String? = nil,
+        tinyASRModelStatus: String? = nil,
+        tinyASRDownloadProgress: Double? = nil,
+        tinyASRDownloadSizeBytes: Int64? = nil,
+        tinyASRCanDelete: Bool = false
+    ) {
+        self.content = content
+        self.search = search
+        self.isRunning = isRunning
+        self.isTranscriptVisible = isTranscriptVisible
+        self.textSize = textSize
+        self.audioStatus = audioStatus
+        self.acpStatus = acpStatus
+        self.importMessages = importMessages
+        self.transcriptionProvider = transcriptionProvider
+        self.activeTranscriptionProvider = activeTranscriptionProvider
+        self.transcriptionFallbackReason = transcriptionFallbackReason
+        self.tinyASRModelStatus = tinyASRModelStatus
+        self.tinyASRDownloadProgress = tinyASRDownloadProgress
+        self.tinyASRDownloadSizeBytes = tinyASRDownloadSizeBytes
+        self.tinyASRCanDelete = tinyASRCanDelete
+    }
 
     static let empty = OverlayState(
         content: .empty(transcript: nil, noHit: false),
@@ -163,6 +204,8 @@ enum HotkeyAction: Sendable, Hashable {
 enum OverlayAction: Sendable, Equatable {
     case shortcut(HotkeyAction), start, stop, importNotes, chooseCLI, resetCLI
     case setTranscriptVisible(Bool), setTextSize(OverlayTextSize)
+    case setTranscriptionProvider(TranscriptionProviderKind)
+    case downloadTinyASRModel, deleteTinyASRModel
     case queryChanged(String), chooseResult(version: UInt64, id: NoteID)
 }
 
