@@ -68,6 +68,89 @@ final class STTContractsTests: XCTestCase {
         }
     }
 
+    private struct TestTimeoutError: Error, LocalizedError {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
+    private final class TimeoutGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private var timerTask: Task<Void, Never>?
+
+        func claimResumeAndTakeTimer() -> (shouldResume: Bool, timer: Task<Void, Never>?) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !resumed else { return (false, nil) }
+            resumed = true
+            let timer = timerTask
+            timerTask = nil
+            return (true, timer)
+        }
+
+        func claimTimeout() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !resumed else { return false }
+            resumed = true
+            timerTask = nil
+            return true
+        }
+
+        func attachTimer(_ timer: Task<Void, Never>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if resumed {
+                return true
+            }
+            timerTask = timer
+            return false
+        }
+    }
+
+    private func withTimeout<T: Sendable>(
+        _ timeout: Duration = .seconds(5),
+        description: String,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let gate = TimeoutGate()
+        return try await withCheckedThrowingContinuation { continuation in
+            let workTask = Task<Void, Never> {
+                let result: Result<T, Error>
+                do {
+                    result = .success(try await operation())
+                } catch {
+                    result = .failure(error)
+                }
+                let action = gate.claimResumeAndTakeTimer()
+                action.timer?.cancel()
+                if action.shouldResume {
+                    continuation.resume(with: result)
+                }
+            }
+
+            let timerTask = Task<Void, Never> {
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                if gate.claimTimeout() {
+                    workTask.cancel()
+                    continuation.resume(
+                        throwing: TestTimeoutError(
+                            description: "Timed out after \(timeout) waiting for \(description)"
+                        )
+                    )
+                }
+            }
+
+            if gate.attachTimer(timerTask) {
+                timerTask.cancel()
+            }
+        }
+    }
+
     func testPCMChunkRoundTripsOwnedFloat32SamplesAndRMS() throws {
         let anchor = ContinuousClock().now
         let activeSamples = [Float](repeating: 0.25, count: 1600)
@@ -159,7 +242,9 @@ final class STTContractsTests: XCTestCase {
             }
         )
 
-        let result = try await STTReplayHarness.replay(chunks: chunks, through: session)
+        let result = try await withTimeout(description: "STTReplayHarness.replay") {
+            try await STTReplayHarness.replay(chunks: chunks, through: session)
+        }
         XCTAssertEqual(result.partials.count, 1)
         XCTAssertEqual(result.finals.count, 1)
         XCTAssertEqual(result.finals[0].text, "志望動機を教えてください。")
@@ -167,7 +252,7 @@ final class STTContractsTests: XCTestCase {
         XCTAssertEqual(result.detectedQuestions[0].segment.text, "志望動機を教えてください。")
     }
 
-    func testReplayCancelsSessionWhenChunkHasWrongGeneration() async {
+    func testReplayCancelsSessionWhenChunkHasWrongGeneration() async throws {
         let origin = ContinuousClock().now
         let wrongGenChunk = STTPCMChunk.float32Mono(
             generation: 99,
@@ -178,7 +263,9 @@ final class STTContractsTests: XCTestCase {
         let session = FakeSTTSession(generation: 1)
 
         do {
-            _ = try await STTReplayHarness.replay(chunks: [wrongGenChunk], through: session)
+            _ = try await withTimeout(description: "STTReplayHarness wrong generation error") {
+                try await STTReplayHarness.replay(chunks: [wrongGenChunk], through: session)
+            }
             XCTFail("Expected generation mismatch error")
         } catch let error as STTProviderError {
             XCTAssertEqual(error, .generationMismatch(expected: 1, actual: 99))

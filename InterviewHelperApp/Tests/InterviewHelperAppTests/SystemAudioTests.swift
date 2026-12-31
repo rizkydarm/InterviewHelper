@@ -321,12 +321,232 @@ final class SystemAudioTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func collectAllEvents(from stream: AsyncStream<AudioEvent>) async -> [AudioEvent] {
-        var events: [AudioEvent] = []
-        for await event in stream {
-            events.append(event)
+    private struct TestTimeoutError: Error, LocalizedError {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
+    private func withTimeout<T: Sendable>(
+        _ timeout: Duration = .seconds(5),
+        description: String,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        struct GateState {
+            var resumed: Bool = false
+            var timerTask: Task<Void, Never>?
         }
-        return events
+        let state = OSAllocatedUnfairLock<GateState>(initialState: GateState())
+        return try await withCheckedThrowingContinuation { continuation in
+            let workTask = Task<Void, Never> {
+                let result: Result<T, Error>
+                do {
+                    result = .success(try await operation())
+                } catch {
+                    result = .failure(error)
+                }
+                let action: (shouldResume: Bool, timer: Task<Void, Never>?) = state.withLock { gate in
+                    guard !gate.resumed else { return (false, nil) }
+                    gate.resumed = true
+                    let timer = gate.timerTask
+                    gate.timerTask = nil
+                    return (true, timer)
+                }
+                action.timer?.cancel()
+                if action.shouldResume {
+                    continuation.resume(with: result)
+                }
+            }
+
+            let timerTask = Task<Void, Never> {
+                do {
+                    try await Task.sleep(for: timeout)
+                } catch {
+                    return
+                }
+                let shouldResume: Bool = state.withLock { gate in
+                    guard !gate.resumed else { return false }
+                    gate.resumed = true
+                    gate.timerTask = nil
+                    return true
+                }
+                if shouldResume {
+                    workTask.cancel()
+                    continuation.resume(
+                        throwing: TestTimeoutError(
+                            description: "Timed out after \(timeout) waiting for \(description)"
+                        )
+                    )
+                }
+            }
+
+            let cancelTimerImmediately: Bool = state.withLock { gate in
+                if gate.resumed {
+                    return true
+                }
+                gate.timerTask = timerTask
+                return false
+            }
+            if cancelTimerImmediately {
+                timerTask.cancel()
+            }
+        }
+    }
+
+    /// Reads an `AsyncStream` with a hard wall-clock timeout per element so missing events
+    /// or teardown deadlocks fail fast instead of hanging CI.
+    private final class BoundedStreamReader<Element: Sendable>: @unchecked Sendable {
+        private struct State {
+            var buffer: [Element] = []
+            var isFinished: Bool = false
+            var waiterID: UInt64 = 0
+            var waiter: CheckedContinuation<Element?, Error>?
+            var timerTask: Task<Void, Never>?
+        }
+
+        private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+        private let pumpTask: Task<Void, Never>
+
+        init(_ stream: AsyncStream<Element>) {
+            let lock = self.lock
+            self.pumpTask = Task<Void, Never> {
+                for await element in stream {
+                    let resumed: (CheckedContinuation<Element?, Error>?, Task<Void, Never>?) = lock.withLock { state in
+                        if let waiter = state.waiter {
+                            state.waiter = nil
+                            let timer = state.timerTask
+                            state.timerTask = nil
+                            return (waiter, timer)
+                        }
+                        state.buffer.append(element)
+                        return (nil, nil)
+                    }
+                    resumed.1?.cancel()
+                    resumed.0?.resume(returning: element)
+                }
+                let resumed: (CheckedContinuation<Element?, Error>?, Task<Void, Never>?) = lock.withLock { state in
+                    state.isFinished = true
+                    let waiter = state.waiter
+                    let timer = state.timerTask
+                    state.waiter = nil
+                    state.timerTask = nil
+                    return (waiter, timer)
+                }
+                resumed.1?.cancel()
+                resumed.0?.resume(returning: nil)
+            }
+        }
+
+        deinit {
+            pumpTask.cancel()
+        }
+
+        func next(
+            timeout: Duration = .seconds(5),
+            description: String = "stream event"
+        ) async throws -> Element? {
+            let immediate: (hasResult: Bool, value: Element?) = lock.withLock { state in
+                if !state.buffer.isEmpty {
+                    return (true, state.buffer.removeFirst())
+                }
+                if state.isFinished {
+                    return (true, nil)
+                }
+                return (false, nil)
+            }
+            if immediate.hasResult {
+                return immediate.value
+            }
+
+            return try await withCheckedThrowingContinuation { continuation in
+                let stored: (hasResult: Bool, value: Element?, token: UInt64) = lock.withLock { state in
+                    if !state.buffer.isEmpty {
+                        return (true, state.buffer.removeFirst(), state.waiterID)
+                    }
+                    if state.isFinished {
+                        return (true, nil, state.waiterID)
+                    }
+                    state.waiterID &+= 1
+                    state.waiter = continuation
+                    return (false, nil, state.waiterID)
+                }
+                if stored.hasResult {
+                    continuation.resume(returning: stored.value)
+                    return
+                }
+
+                let myToken = stored.token
+                let timer = Task<Void, Never> { [lock] in
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    let waiter: CheckedContinuation<Element?, Error>? = lock.withLock { state in
+                        guard state.waiterID == myToken, let current = state.waiter else {
+                            return nil
+                        }
+                        state.waiter = nil
+                        state.timerTask = nil
+                        return current
+                    }
+                    waiter?.resume(
+                        throwing: TestTimeoutError(
+                            description: "Timed out after \(timeout) waiting for \(description)"
+                        )
+                    )
+                }
+
+                let shouldCancelTimer: Bool = lock.withLock { state in
+                    if state.waiterID != myToken || state.waiter == nil {
+                        return true
+                    }
+                    state.timerTask = timer
+                    return false
+                }
+                if shouldCancelTimer {
+                    timer.cancel()
+                }
+            }
+        }
+
+        func collectAll(
+            timeout: Duration = .seconds(5),
+            description: String = "stream completion"
+        ) async throws -> [Element] {
+            let deadline = ContinuousClock().now.advanced(by: timeout)
+            var collected: [Element] = []
+            while true {
+                let remaining = ContinuousClock().now.duration(to: deadline)
+                guard remaining > .zero else {
+                    throw TestTimeoutError(
+                        description: "Timed out after \(timeout) waiting for \(description)"
+                    )
+                }
+                guard let element = try await next(timeout: remaining, description: description) else {
+                    return collected
+                }
+                collected.append(element)
+            }
+        }
+    }
+
+    private func collectAllEvents<Element: Sendable>(
+        from stream: AsyncStream<Element>,
+        timeout: Duration = .seconds(5),
+        description: String = "stream completion"
+    ) async throws -> [Element] {
+        let reader = BoundedStreamReader(stream)
+        return try await reader.collectAll(timeout: timeout, description: description)
+    }
+
+    private func stopService(
+        _ service: SystemAudioService,
+        generation: UInt64,
+        timeout: Duration = .seconds(5)
+    ) async throws {
+        try await withTimeout(timeout, description: "service.stop(generation: \(generation))") {
+            await service.stop(generation: generation)
+        }
     }
 
     private func makePCMBuffer(
@@ -358,12 +578,12 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider, clock: clock)
 
         let stream = await service.start(generation: 1)
-        var iterator = stream.makeAsyncIterator()
+        let reader = BoundedStreamReader(stream)
 
-        let first = await iterator.next()
+        let first = try await reader.next(description: "checking")
         XCTAssertEqual(first, .status(.checking))
 
-        let second = await iterator.next()
+        let second = try await reader.next(description: "listening")
         XCTAssertEqual(second, .status(.listening))
 
         let captureSession = try XCTUnwrap(capture.session(for: 1))
@@ -376,9 +596,9 @@ final class SystemAudioTests: XCTestCase {
         let v2 = TranscriptSegment(text: "月面図書館ではどんな工夫を", range: Duration.zero..<Duration.milliseconds(1500))
         sttSession.send(STTTranscriptEvent(generation: 1, segmentID: 1, range: v2.range, text: v2.text, isFinal: false))
 
-        let ev1 = await iterator.next()
+        let ev1 = try await reader.next(description: "volatile v1")
         XCTAssertEqual(ev1, .volatile(v1))
-        let ev2 = await iterator.next()
+        let ev2 = try await reader.next(description: "volatile v2")
         XCTAssertEqual(ev2, .volatile(v2))
 
         // Active audio followed by finalized question + 500ms silent audio emits .final then .questionEnd.
@@ -397,9 +617,9 @@ final class SystemAudioTests: XCTestCase {
         clock.advance(by: .milliseconds(400))
         captureSession.sendEvent(.activity(range: Duration.seconds(2)..<Duration.milliseconds(2500), isSpeechActive: false, observedAt: detectedInstant))
 
-        let finalEvent = await iterator.next()
+        let finalEvent = try await reader.next(description: "final segment")
         XCTAssertEqual(finalEvent, .final(finalSeg))
-        let questionEvent = await iterator.next()
+        let questionEvent = try await reader.next(description: "questionEnd")
         XCTAssertEqual(
             questionEvent,
             .questionEnd(
@@ -411,16 +631,16 @@ final class SystemAudioTests: XCTestCase {
             )
         )
 
-        await service.stop(generation: 2)
-        let stopEvent = await iterator.next()
+        try await stopService(service, generation: 2)
+        let stopEvent = try await reader.next(description: "stopped")
         XCTAssertEqual(stopEvent, .status(.stopped))
-        let endEvent = await iterator.next()
+        let endEvent = try await reader.next(description: "stream end")
         XCTAssertNil(endEvent)
         XCTAssertGreaterThanOrEqual(captureSession.stopCount, 1)
         XCTAssertGreaterThanOrEqual(sttSession.cancelCount, 1)
     }
 
-    func testSystemAudioPermissionDeniedEmitsNeedsPermissionThenFailedAndFinishes() async {
+    func testSystemAudioPermissionDeniedEmitsNeedsPermissionThenFailedAndFinishes() async throws {
         let capture = MockCaptureBackend {
             $0.systemPermission = .needsPrompt
             $0.systemRequestGranted = false
@@ -434,7 +654,7 @@ final class SystemAudioTests: XCTestCase {
         )
 
         let stream = await service.start(generation: 1)
-        let events = await collectAllEvents(from: stream)
+        let events = try await collectAllEvents(from: stream)
 
         XCTAssertEqual(
             events,
@@ -447,7 +667,7 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(capture.startCallCount, 0)
     }
 
-    func testSystemAudioPermissionGrantedAfterPromptTransitionsToListening() async {
+    func testSystemAudioPermissionGrantedAfterPromptTransitionsToListening() async throws {
         let capture = MockCaptureBackend {
             $0.systemPermission = .needsPrompt
             $0.systemRequestGranted = true
@@ -456,25 +676,25 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream = await service.start(generation: 1)
-        var iterator = stream.makeAsyncIterator()
+        let reader = BoundedStreamReader(stream)
 
-        let s1 = await iterator.next()
+        let s1 = try await reader.next(description: "checking")
         XCTAssertEqual(s1, .status(.checking))
-        let s2 = await iterator.next()
+        let s2 = try await reader.next(description: "needsPermission")
         XCTAssertEqual(s2, .status(.needsPermission(.systemAudio)))
-        let s3 = await iterator.next()
+        let s3 = try await reader.next(description: "checking after grant")
         XCTAssertEqual(s3, .status(.checking))
-        let s4 = await iterator.next()
+        let s4 = try await reader.next(description: "listening")
         XCTAssertEqual(s4, .status(.listening))
 
-        await service.stop(generation: 2)
-        let s5 = await iterator.next()
+        try await stopService(service, generation: 2)
+        let s5 = try await reader.next(description: "stopped")
         XCTAssertEqual(s5, .status(.stopped))
-        let s6 = await iterator.next()
+        let s6 = try await reader.next(description: "stream end")
         XCTAssertNil(s6)
     }
 
-    func testSpeechPermissionDeniedFailsCleanly() async {
+    func testSpeechPermissionDeniedFailsCleanly() async throws {
         let capture = MockCaptureBackend()
         let provider = MockSTTProvider(id: .apple) {
             $0.readiness = .permissionDenied(.speech)
@@ -482,7 +702,7 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream = await service.start(generation: 1)
-        let events = await collectAllEvents(from: stream)
+        let events = try await collectAllEvents(from: stream)
         XCTAssertEqual(
             events,
             [
@@ -493,7 +713,7 @@ final class SystemAudioTests: XCTestCase {
         )
     }
 
-    func testAssetDownloadProgressIncludingUnknownFractionThenListening() async {
+    func testAssetDownloadProgressIncludingUnknownFractionThenListening() async throws {
         let capture = MockCaptureBackend()
         let provider = MockSTTProvider(id: .apple) {
             $0.readiness = .assetsMissing
@@ -502,30 +722,30 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream = await service.start(generation: 1)
-        var iterator = stream.makeAsyncIterator()
+        let reader = BoundedStreamReader(stream)
 
-        let a1 = await iterator.next()
+        let a1 = try await reader.next(description: "checking")
         XCTAssertEqual(a1, .status(.checking))
-        let a2 = await iterator.next()
+        let a2 = try await reader.next(description: "needsAssets")
         XCTAssertEqual(a2, .status(.needsAssets))
-        let a3 = await iterator.next()
+        let a3 = try await reader.next(description: "downloading nil")
         XCTAssertEqual(a3, .status(.downloading(fraction: nil)))
-        let a4 = await iterator.next()
+        let a4 = try await reader.next(description: "downloading 0.25")
         XCTAssertEqual(a4, .status(.downloading(fraction: 0.25)))
-        let a5 = await iterator.next()
+        let a5 = try await reader.next(description: "downloading 1.0")
         XCTAssertEqual(a5, .status(.downloading(fraction: 1.0)))
-        let a6 = await iterator.next()
+        let a6 = try await reader.next(description: "listening")
         XCTAssertEqual(a6, .status(.listening))
         XCTAssertEqual(provider.installCount, 1)
 
-        await service.stop(generation: 2)
-        let a7 = await iterator.next()
+        try await stopService(service, generation: 2)
+        let a7 = try await reader.next(description: "stopped")
         XCTAssertEqual(a7, .status(.stopped))
-        let a8 = await iterator.next()
+        let a8 = try await reader.next(description: "stream end")
         XCTAssertNil(a8)
     }
 
-    func testMissingAssetFailureAndUnsupportedLocaleStates() async {
+    func testMissingAssetFailureAndUnsupportedLocaleStates() async throws {
         let missingCapture = MockCaptureBackend()
         let missingProvider = MockSTTProvider(id: .apple) {
             $0.readiness = .assetsMissing
@@ -533,7 +753,7 @@ final class SystemAudioTests: XCTestCase {
         }
         let assetService = SystemAudioService(captureBackend: missingCapture, provider: missingProvider)
         let assetStream = await assetService.start(generation: 1)
-        let assetEvents = await collectAllEvents(from: assetStream)
+        let assetEvents = try await collectAllEvents(from: assetStream)
         XCTAssertEqual(
             assetEvents,
             [
@@ -549,7 +769,7 @@ final class SystemAudioTests: XCTestCase {
         }
         let unsupportedService = SystemAudioService(captureBackend: unsupportedCapture, provider: unsupportedProvider)
         let unsupportedStream = await unsupportedService.start(generation: 1)
-        let unsupportedEvents = await collectAllEvents(from: unsupportedStream)
+        let unsupportedEvents = try await collectAllEvents(from: unsupportedStream)
         XCTAssertEqual(
             unsupportedEvents,
             [
@@ -580,10 +800,10 @@ final class SystemAudioTests: XCTestCase {
         )
 
         let stream = await service.start(generation: 1)
-        var iter = stream.makeAsyncIterator()
-        let s1 = await iter.next()
+        let reader = BoundedStreamReader(stream)
+        let s1 = try await reader.next(description: "checking")
         XCTAssertEqual(s1, .status(.checking))
-        let s2 = await iter.next()
+        let s2 = try await reader.next(description: "listening")
         XCTAssertEqual(s2, .status(.listening))
 
         let activeProvider = await service.activeProviderID
@@ -596,10 +816,10 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(tinyASR.installCount, 0)
         XCTAssertEqual(capture.requestedFormat(for: 1)?.sampleRate, 24_000)
 
-        await service.stop(generation: 2)
+        try await stopService(service, generation: 2)
     }
 
-    func testTinyASRUnreadyDoesNotFallbackWhenAppleNotReady() async {
+    func testTinyASRUnreadyDoesNotFallbackWhenAppleNotReady() async throws {
         let capture = MockCaptureBackend()
         let tinyASR = MockSTTProvider(id: .tinyASR) {
             $0.readiness = .assetsMissing
@@ -614,7 +834,7 @@ final class SystemAudioTests: XCTestCase {
         )
 
         let stream = await service.start(generation: 1)
-        let events = await collectAllEvents(from: stream)
+        let events = try await collectAllEvents(from: stream)
         XCTAssertEqual(events, [.status(.checking), .status(.needsAssets), .status(.failed(.assets))])
         XCTAssertEqual(apple.installCount, 0)
         XCTAssertEqual(tinyASR.installCount, 0)
@@ -629,9 +849,9 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: tinyASR)
 
         let stream = await service.start(generation: 1)
-        var iter = stream.makeAsyncIterator()
-        _ = await iter.next()
-        let listening = await iter.next()
+        let reader = BoundedStreamReader(stream)
+        _ = try await reader.next(description: "checking")
+        let listening = try await reader.next(description: "listening")
         XCTAssertEqual(listening, .status(.listening))
 
         XCTAssertEqual(capture.requestedFormat(for: 1), .tinyASR16kMonoFloat32)
@@ -639,7 +859,7 @@ final class SystemAudioTests: XCTestCase {
         let activeProvider = await service.activeProviderID
         XCTAssertEqual(activeProvider, .tinyASR)
 
-        await service.stop(generation: 2)
+        try await stopService(service, generation: 2)
     }
 
     func testUnexpectedStreamEndReportsCaptureFailureAndAllowsFreshRetry() async throws {
@@ -648,33 +868,33 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream1 = await service.start(generation: 1)
-        var iter1 = stream1.makeAsyncIterator()
-        let e1 = await iter1.next()
+        let reader1 = BoundedStreamReader(stream1)
+        let e1 = try await reader1.next(description: "gen1 checking")
         XCTAssertEqual(e1, .status(.checking))
-        let e2 = await iter1.next()
+        let e2 = try await reader1.next(description: "gen1 listening")
         XCTAssertEqual(e2, .status(.listening))
 
         let session1 = try XCTUnwrap(capture.session(for: 1))
         session1.finishStreams()
 
-        let e3 = await iter1.next()
+        let e3 = try await reader1.next(description: "gen1 failed(.capture)")
         XCTAssertEqual(e3, .status(.failed(.capture)))
-        let e4 = await iter1.next()
+        let e4 = try await reader1.next(description: "gen1 end")
         XCTAssertNil(e4)
         XCTAssertGreaterThanOrEqual(session1.stopCount, 1)
 
         // Retry with a fresh monotonically increasing generation succeeds.
         let stream2 = await service.start(generation: 2)
-        var iter2 = stream2.makeAsyncIterator()
-        let r1 = await iter2.next()
+        let reader2 = BoundedStreamReader(stream2)
+        let r1 = try await reader2.next(description: "gen2 checking")
         XCTAssertEqual(r1, .status(.checking))
-        let r2 = await iter2.next()
+        let r2 = try await reader2.next(description: "gen2 listening")
         XCTAssertEqual(r2, .status(.listening))
 
-        await service.stop(generation: 3)
-        let r3 = await iter2.next()
+        try await stopService(service, generation: 3)
+        let r3 = try await reader2.next(description: "gen2 stopped")
         XCTAssertEqual(r3, .status(.stopped))
-        let r4 = await iter2.next()
+        let r4 = try await reader2.next(description: "gen2 end")
         XCTAssertNil(r4)
     }
 
@@ -684,18 +904,49 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream = await service.start(generation: 1)
-        var iter = stream.makeAsyncIterator()
-        _ = await iter.next()
-        let listening = await iter.next()
+        let reader = BoundedStreamReader(stream)
+        _ = try await reader.next(description: "checking")
+        let listening = try await reader.next(description: "listening")
         XCTAssertEqual(listening, .status(.listening))
 
         let captureSession = try XCTUnwrap(capture.session(for: 1))
         let sttSession = try XCTUnwrap(provider.session(for: 1))
         sttSession.failEvents(with: STTProviderError.runtimeFailure(reason: "decoder crash"))
 
-        let failed = await iter.next()
+        let failed = try await reader.next(description: "failed(.analysis)")
         XCTAssertEqual(failed, .status(.failed(.analysis)))
-        let ended = await iter.next()
+        let ended = try await reader.next(description: "stream end")
+        XCTAssertNil(ended)
+        XCTAssertGreaterThanOrEqual(captureSession.stopCount, 1)
+        XCTAssertGreaterThanOrEqual(sttSession.cancelCount, 1)
+    }
+
+    func testMidSessionPCMPumpAppendErrorFailsAndTearsDown() async throws {
+        let capture = MockCaptureBackend()
+        let provider = MockSTTProvider(id: .tinyASR)
+        let service = SystemAudioService(captureBackend: capture, provider: provider)
+
+        let stream = await service.start(generation: 1)
+        let reader = BoundedStreamReader(stream)
+        _ = try await reader.next(description: "checking")
+        let listening = try await reader.next(description: "listening")
+        XCTAssertEqual(listening, .status(.listening))
+
+        let captureSession = try XCTUnwrap(capture.session(for: 1))
+        let sttSession = try XCTUnwrap(provider.session(for: 1))
+        sttSession.setAppendError(STTProviderError.runtimeFailure(reason: "pcm overflow"))
+
+        let chunk = STTPCMChunk.float32Mono(
+            generation: 1,
+            samples: [Float](repeating: 0.1, count: 320),
+            streamTime: .zero,
+            monotonicAnchor: ContinuousClock().now
+        )
+        captureSession.sendChunk(chunk)
+
+        let failed = try await reader.next(description: "failed(.analysis) from pcmPump")
+        XCTAssertEqual(failed, .status(.failed(.analysis)))
+        let ended = try await reader.next(description: "stream end after pcmPump failure")
         XCTAssertNil(ended)
         XCTAssertGreaterThanOrEqual(captureSession.stopCount, 1)
         XCTAssertGreaterThanOrEqual(sttSession.cancelCount, 1)
@@ -707,18 +958,18 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream = await service.start(generation: 1)
-        var iter = stream.makeAsyncIterator()
-        let d1 = await iter.next()
+        let reader = BoundedStreamReader(stream)
+        let d1 = try await reader.next(description: "checking")
         XCTAssertEqual(d1, .status(.checking))
-        let d2 = await iter.next()
+        let d2 = try await reader.next(description: "listening")
         XCTAssertEqual(d2, .status(.listening))
 
         let session = try XCTUnwrap(capture.session(for: 1))
         session.sendEvent(.failure(.discontinuity))
 
-        let d3 = await iter.next()
+        let d3 = try await reader.next(description: "failed(.discontinuity)")
         XCTAssertEqual(d3, .status(.failed(.discontinuity)))
-        let d4 = await iter.next()
+        let d4 = try await reader.next(description: "stream end")
         XCTAssertNil(d4)
         XCTAssertGreaterThanOrEqual(session.stopCount, 1)
     }
@@ -729,41 +980,41 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream1 = await service.start(generation: 5)
-        var iter1 = stream1.makeAsyncIterator()
-        let g1 = await iter1.next()
+        let reader1 = BoundedStreamReader(stream1)
+        let g1 = try await reader1.next(description: "gen5 checking")
         XCTAssertEqual(g1, .status(.checking))
-        let g2 = await iter1.next()
+        let g2 = try await reader1.next(description: "gen5 listening")
         XCTAssertEqual(g2, .status(.listening))
         let stt1 = try XCTUnwrap(provider.session(for: 5))
 
         // Stale start (<= 5) returns an immediately finished stream without disturbing generation 5.
         let staleStream = await service.start(generation: 4)
-        let staleEvents = await collectAllEvents(from: staleStream)
+        let staleEvents = try await collectAllEvents(from: staleStream)
         XCTAssertTrue(staleEvents.isEmpty)
         let equalStream = await service.start(generation: 5)
-        let equalEvents = await collectAllEvents(from: equalStream)
+        let equalEvents = try await collectAllEvents(from: equalStream)
         XCTAssertTrue(equalEvents.isEmpty)
 
         // Stale stop (<= 5) is ignored.
-        await service.stop(generation: 5)
+        try await stopService(service, generation: 5)
 
         // Generation 5 is still alive and delivering events.
         let seg = TranscriptSegment(text: "確認テストですか？", range: Duration.zero..<Duration.seconds(1))
         stt1.send(STTTranscriptEvent(generation: 5, segmentID: 1, range: seg.range, text: seg.text, isFinal: false))
-        let g3 = await iter1.next()
+        let g3 = try await reader1.next(description: "gen5 volatile")
         XCTAssertEqual(g3, .volatile(seg))
 
         // Newer generation 6 supersedes generation 5 and closes stream1.
         let stream2 = await service.start(generation: 6)
-        let g4 = await iter1.next()
+        let g4 = try await reader1.next(description: "gen5 stopped")
         XCTAssertEqual(g4, .status(.stopped))
-        let g5 = await iter1.next()
+        let g5 = try await reader1.next(description: "gen5 end")
         XCTAssertNil(g5)
 
-        var iter2 = stream2.makeAsyncIterator()
-        let g6 = await iter2.next()
+        let reader2 = BoundedStreamReader(stream2)
+        let g6 = try await reader2.next(description: "gen6 checking")
         XCTAssertEqual(g6, .status(.checking))
-        let g7 = await iter2.next()
+        let g7 = try await reader2.next(description: "gen6 listening")
         XCTAssertEqual(g7, .status(.listening))
 
         // Late callback sent to old session cannot leak into generation 6.
@@ -777,19 +1028,19 @@ final class SystemAudioTests: XCTestCase {
             )
         )
 
-        await service.stop(generation: 7)
-        let g8 = await iter2.next()
+        try await stopService(service, generation: 7)
+        let g8 = try await reader2.next(description: "gen6 stopped")
         XCTAssertEqual(g8, .status(.stopped))
-        let g9 = await iter2.next()
+        let g9 = try await reader2.next(description: "gen6 end")
         XCTAssertNil(g9)
     }
 
-    func testStopWhenAlreadyStoppedIsSafe() async {
+    func testStopWhenAlreadyStoppedIsSafe() async throws {
         let capture = MockCaptureBackend()
         let provider = MockSTTProvider(id: .apple)
         let service = SystemAudioService(captureBackend: capture, provider: provider)
-        await service.stop(generation: 1)
-        await service.stop(generation: 2)
+        try await stopService(service, generation: 1)
+        try await stopService(service, generation: 2)
         XCTAssertEqual(capture.startCallCount, 0)
     }
 
@@ -799,18 +1050,18 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream = await service.start(generation: 1)
-        var iter = stream.makeAsyncIterator()
-        let p1 = await iter.next()
+        let reader = BoundedStreamReader(stream)
+        let p1 = try await reader.next(description: "checking")
         XCTAssertEqual(p1, .status(.checking))
-        let p2 = await iter.next()
+        let p2 = try await reader.next(description: "listening")
         XCTAssertEqual(p2, .status(.listening))
 
         let session = try XCTUnwrap(capture.session(for: 1))
         session.sendEvent(.failure(.denied(.systemAudio)))
 
-        let p3 = await iter.next()
+        let p3 = try await reader.next(description: "failed(.denied)")
         XCTAssertEqual(p3, .status(.failed(.denied(.systemAudio))))
-        let p4 = await iter.next()
+        let p4 = try await reader.next(description: "stream end")
         XCTAssertNil(p4)
         XCTAssertGreaterThanOrEqual(session.stopCount, 1)
     }
@@ -835,7 +1086,9 @@ final class SystemAudioTests: XCTestCase {
         let sttSession = try XCTUnwrap(provider.session(for: 1))
 
         consumerTask.cancel()
-        await consumerTask.value
+        try await withTimeout(description: "consumer task cancellation") {
+            await consumerTask.value
+        }
 
         for _ in 0..<50 where captureSession.stopCount == 0 || sttSession.cancelCount == 0 {
             try? await Task.sleep(for: .milliseconds(10))
@@ -876,10 +1129,7 @@ final class SystemAudioTests: XCTestCase {
         bridge.close()
         bridge.close()
 
-        var chunks: [STTPCMChunk] = []
-        for await chunk in bridge.pcmChunks {
-            chunks.append(chunk)
-        }
+        let chunks = try await collectAllEvents(from: bridge.pcmChunks, description: "bridge pcmChunks")
         XCTAssertEqual(chunks.count, 2)
         XCTAssertEqual(chunks[0].generation, 1)
         XCTAssertEqual(chunks[0].format, .tinyASR16kMonoFloat32)
@@ -891,10 +1141,7 @@ final class SystemAudioTests: XCTestCase {
         let reconstructed = try XCTUnwrap(chunks[0].makeAVAudioPCMBuffer(format: targetAVFormat))
         XCTAssertEqual(Int(reconstructed.frameLength), chunks[0].frameCount)
 
-        var bridgeEvents: [AudioBridgeEvent] = []
-        for await event in bridge.events {
-            bridgeEvents.append(event)
-        }
+        let bridgeEvents = try await collectAllEvents(from: bridge.events, description: "bridge events")
         XCTAssertEqual(bridgeEvents.count, 2)
 
         if case .activity(let r1, let active1, _) = bridgeEvents[0],
@@ -933,10 +1180,7 @@ final class SystemAudioTests: XCTestCase {
             duration: CMTime(value: 1600, timescale: 16_000)
         )
 
-        var gapEvents: [AudioBridgeEvent] = []
-        for await event in gapBridge.events {
-            gapEvents.append(event)
-        }
+        let gapEvents = try await collectAllEvents(from: gapBridge.events, description: "gapBridge events")
         XCTAssertEqual(gapEvents.last, .failure(.discontinuity))
 
         let backwardBridge = AudioInputBridge(
@@ -955,10 +1199,7 @@ final class SystemAudioTests: XCTestCase {
             duration: CMTime(value: 1600, timescale: 16_000)
         )
 
-        var backwardEvents: [AudioBridgeEvent] = []
-        for await event in backwardBridge.events {
-            backwardEvents.append(event)
-        }
+        let backwardEvents = try await collectAllEvents(from: backwardBridge.events, description: "backwardBridge events")
         XCTAssertEqual(backwardEvents.last, .failure(.discontinuity))
     }
 
@@ -983,10 +1224,7 @@ final class SystemAudioTests: XCTestCase {
             )
         }
 
-        var events: [AudioBridgeEvent] = []
-        for await event in bridge.events {
-            events.append(event)
-        }
+        let events = try await collectAllEvents(from: bridge.events, description: "overflow bridge events")
         XCTAssertEqual(events.last, .failure(.discontinuity))
     }
 
@@ -1011,9 +1249,9 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider, clock: clock)
 
         let stream = await service.start(generation: 1)
-        var iter = stream.makeAsyncIterator()
-        _ = await iter.next()
-        _ = await iter.next()
+        let reader = BoundedStreamReader(stream)
+        _ = try await reader.next(description: "checking")
+        _ = try await reader.next(description: "listening")
 
         let captureSession = try XCTUnwrap(capture.session(for: 1))
         let sttSession = try XCTUnwrap(provider.session(for: 1))
@@ -1025,7 +1263,7 @@ final class SystemAudioTests: XCTestCase {
 
         clock.advance(by: .milliseconds(100))
         sttSession.send(STTTranscriptEvent(generation: 1, segmentID: 1, range: segment.range, text: segment.text, isFinal: true))
-        let finalEvent = await iter.next()
+        let finalEvent = try await reader.next(description: "final segment")
         XCTAssertEqual(finalEvent, .final(segment))
 
         let silentObservedAt = origin.advanced(by: .milliseconds(2500))
@@ -1033,7 +1271,7 @@ final class SystemAudioTests: XCTestCase {
         let expectedDetectedAt = origin.advanced(by: .milliseconds(3300))
         captureSession.sendEvent(.activity(range: Duration.seconds(2)..<Duration.milliseconds(2500), isSpeechActive: false, observedAt: silentObservedAt))
 
-        let questionEvent = await iter.next()
+        let questionEvent = try await reader.next(description: "questionEnd")
         XCTAssertEqual(
             questionEvent,
             .questionEnd(
@@ -1045,7 +1283,7 @@ final class SystemAudioTests: XCTestCase {
             )
         )
 
-        await service.stop(generation: 2)
+        try await stopService(service, generation: 2)
     }
 
     func testM7StopRelayAndRetiredSessionsDeallocateAfterRepeatedStartsFailedStartsAndRevocation() async throws {
@@ -1087,34 +1325,34 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream1 = await service.start(generation: 1)
-        var iter1 = stream1.makeAsyncIterator()
-        _ = await iter1.next()
-        _ = await iter1.next()
+        let reader1 = BoundedStreamReader(stream1)
+        _ = try await reader1.next(description: "gen1 checking")
+        _ = try await reader1.next(description: "gen1 listening")
         weak var weakCapture1 = capture.session(for: 1)
         weak var weakSTT1 = provider.session(for: 1)
         XCTAssertNotNil(weakCapture1)
         XCTAssertNotNil(weakSTT1)
 
         let stream2 = await service.start(generation: 2)
-        var iter2 = stream2.makeAsyncIterator()
-        _ = await iter2.next()
-        _ = await iter2.next()
+        let reader2 = BoundedStreamReader(stream2)
+        _ = try await reader2.next(description: "gen2 checking")
+        _ = try await reader2.next(description: "gen2 listening")
         weak var weakCapture2 = capture.session(for: 2)
 
         capture.session(for: 2)?.sendEvent(.failure(.denied(.systemAudio)))
-        let revokedEvent = await iter2.next()
+        let revokedEvent = try await reader2.next(description: "gen2 revoked")
         XCTAssertEqual(revokedEvent, .status(.failed(.denied(.systemAudio))))
-        let revokedEnd = await iter2.next()
+        let revokedEnd = try await reader2.next(description: "gen2 revoked end")
         XCTAssertNil(revokedEnd)
 
         capture.update { $0.startFailure = .capture }
         let stream3 = await service.start(generation: 3)
-        let failedEvents = await collectAllEvents(from: stream3)
+        let failedEvents = try await collectAllEvents(from: stream3)
         XCTAssertEqual(failedEvents.last, .status(.failed(.capture)))
 
         capture.releaseStoredObjects()
         provider.releaseStoredObjects()
-        await service.stop(generation: 4)
+        try await stopService(service, generation: 4)
         await Task.yield()
 
         XCTAssertNil(weakCapture1, "Superseded capture session must deallocate")
@@ -1130,13 +1368,13 @@ final class SystemAudioTests: XCTestCase {
         let service = SystemAudioService(captureBackend: capture, provider: provider)
 
         let stream1 = await service.start(generation: 1)
-        let events1 = await collectAllEvents(from: stream1)
+        let events1 = try await collectAllEvents(from: stream1)
         XCTAssertEqual(events1, [.status(.checking), .status(.failed(.assets))])
 
         provider.update { $0.createError = nil }
         capture.update { $0.startError = CancellationError() }
         let stream2 = await service.start(generation: 2)
-        let events2 = await collectAllEvents(from: stream2)
+        let events2 = try await collectAllEvents(from: stream2)
         XCTAssertEqual(events2, [.status(.checking), .status(.failed(.capture))])
         XCTAssertEqual(provider.session(for: 2)?.cancelCount, 1)
 
@@ -1145,33 +1383,35 @@ final class SystemAudioTests: XCTestCase {
             $0.startFailure = .capture
         }
         let stream3 = await service.start(generation: 3)
-        let events3 = await collectAllEvents(from: stream3)
+        let events3 = try await collectAllEvents(from: stream3)
         XCTAssertEqual(events3, [.status(.checking), .status(.failed(.capture))])
         XCTAssertEqual(provider.session(for: 3)?.cancelCount, 1)
 
         capture.update { $0.startFailure = nil }
         let stream4 = await service.start(generation: 4)
-        var iter4 = stream4.makeAsyncIterator()
-        let r1 = await iter4.next()
+        let reader4 = BoundedStreamReader(stream4)
+        let r1 = try await reader4.next(description: "gen4 checking")
         XCTAssertEqual(r1, .status(.checking))
-        let r2 = await iter4.next()
+        let r2 = try await reader4.next(description: "gen4 listening")
         XCTAssertEqual(r2, .status(.listening))
 
-        await service.stop(generation: 5)
-        let r3 = await iter4.next()
+        try await stopService(service, generation: 5)
+        let r3 = try await reader4.next(description: "gen4 stopped")
         XCTAssertEqual(r3, .status(.stopped))
     }
 
-    func testM7SingleTeardownOwnerCancelsAnalyzerStrictlyOnce() async {
+    func testM7SingleTeardownOwnerCancelsAnalyzerStrictlyOnce() async throws {
         let counter = OSAllocatedUnfairLock<Int>(initialState: 0)
         let owner = AnalyzerTeardownOwner {
             counter.withLock { $0 += 1 }
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<8 {
-                group.addTask {
-                    await owner.cancelIfNeeded()
+        try await withTimeout(description: "AnalyzerTeardownOwner concurrent cancel") {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<8 {
+                    group.addTask {
+                        await owner.cancelIfNeeded()
+                    }
                 }
             }
         }

@@ -348,7 +348,18 @@ actor SystemAudioService: InterviewAudioService {
         }
     }
 
-    private func failCurrentSession(generation: UInt64, failure: AudioFailure) async {
+    private enum SessionFailureOrigin {
+        case runLoop
+        case pcmPump
+        case activity
+        case transcript
+    }
+
+    private func failCurrentSession(
+        generation: UInt64,
+        failure: AudioFailure,
+        origin: SessionFailureOrigin
+    ) async {
         guard var current = activeSession, current.generation == generation else {
             return
         }
@@ -363,11 +374,15 @@ actor SystemAudioService: InterviewAudioService {
         let pumpTask = current.pcmPumpTask
         let activityTask = current.activityTask
         let transcriptTask = current.transcriptTask
+        let runTask = current.runTask
         let existingTeardown = pendingTeardownTask
 
-        pumpTask?.cancel()
-        activityTask?.cancel()
-        transcriptTask?.cancel()
+        // Cancel sibling tasks only and never await the calling task inside `teardown`
+        // (awaiting self from within pcmPump/activity/transcript/runLoop causes a deadlock).
+        if origin != .pcmPump { pumpTask?.cancel() }
+        if origin != .activity { activityTask?.cancel() }
+        if origin != .transcript { transcriptTask?.cancel() }
+        if origin != .runLoop { runTask?.cancel() }
 
         let teardown = Task<Void, Never> {
             if let existingTeardown {
@@ -379,17 +394,41 @@ actor SystemAudioService: InterviewAudioService {
             if let sttSession {
                 await sttSession.cancel()
             }
-            if let pumpTask {
+            if origin != .pcmPump, let pumpTask {
                 await pumpTask.value
             }
-            if let activityTask {
+            if origin != .activity, let activityTask {
                 await activityTask.value
             }
-            if let transcriptTask {
+            if origin != .transcript, let transcriptTask {
                 await transcriptTask.value
             }
+            if origin != .runLoop, let runTask {
+                await runTask.value
+            }
         }
-        pendingTeardownTask = teardown
+
+        let callerTask: Task<Void, Never>?
+        switch origin {
+        case .runLoop:
+            callerTask = runTask
+        case .pcmPump:
+            callerTask = pumpTask
+        case .activity:
+            callerTask = activityTask
+        case .transcript:
+            callerTask = transcriptTask
+        }
+
+        // Subsequent start()/stop() calls wait on `fullDrain`, ensuring the calling task
+        // finishes unwinding and drops its session references once `failCurrentSession` returns.
+        let fullDrain = Task<Void, Never> {
+            await teardown.value
+            if let callerTask {
+                await callerTask.value
+            }
+        }
+        pendingTeardownTask = fullDrain
         await teardown.value
 
         // Emit terminal failure and finish stream only after capture and decoder teardown completes.
@@ -418,7 +457,7 @@ actor SystemAudioService: InterviewAudioService {
             break
         case .denied:
             sink.emitStatus(.needsPermission(.systemAudio))
-            await failCurrentSession(generation: generation, failure: .denied(.systemAudio))
+            await failCurrentSession(generation: generation, failure: .denied(.systemAudio), origin: .runLoop)
             return
         case .needsPrompt:
             sink.emitStatus(.needsPermission(.systemAudio))
@@ -427,7 +466,7 @@ actor SystemAudioService: InterviewAudioService {
                 return
             }
             guard granted else {
-                await failCurrentSession(generation: generation, failure: .denied(.systemAudio))
+                await failCurrentSession(generation: generation, failure: .denied(.systemAudio), origin: .runLoop)
                 return
             }
             sink.emitStatus(.checking)
@@ -444,17 +483,17 @@ actor SystemAudioService: InterviewAudioService {
             )
         } catch is CancellationError {
             if isCurrent(generation: generation), !Task.isCancelled {
-                await failCurrentSession(generation: generation, failure: .assets)
+                await failCurrentSession(generation: generation, failure: .assets, origin: .runLoop)
             }
             return
         } catch let failure as AudioFailure {
             if isCurrent(generation: generation) {
-                await failCurrentSession(generation: generation, failure: failure)
+                await failCurrentSession(generation: generation, failure: failure, origin: .runLoop)
             }
             return
         } catch {
             if isCurrent(generation: generation) {
-                await failCurrentSession(generation: generation, failure: Self.mapProviderError(error))
+                await failCurrentSession(generation: generation, failure: Self.mapProviderError(error), origin: .runLoop)
             }
             return
         }
@@ -478,17 +517,17 @@ actor SystemAudioService: InterviewAudioService {
             )
         } catch is CancellationError {
             if isCurrent(generation: generation), !Task.isCancelled {
-                await failCurrentSession(generation: generation, failure: .capture)
+                await failCurrentSession(generation: generation, failure: .capture, origin: .runLoop)
             }
             return
         } catch let failure as AudioFailure {
             if isCurrent(generation: generation) {
-                await failCurrentSession(generation: generation, failure: failure)
+                await failCurrentSession(generation: generation, failure: failure, origin: .runLoop)
             }
             return
         } catch {
             if isCurrent(generation: generation) {
-                await failCurrentSession(generation: generation, failure: .capture)
+                await failCurrentSession(generation: generation, failure: .capture, origin: .runLoop)
             }
             return
         }
@@ -509,14 +548,15 @@ actor SystemAudioService: InterviewAudioService {
                     try await sttSession.append(chunk)
                 } catch is CancellationError {
                     if !Task.isCancelled {
-                        await self?.failCurrentSession(generation: generation, failure: .analysis)
+                        await self?.failCurrentSession(generation: generation, failure: .analysis, origin: .pcmPump)
                     }
                     return
                 } catch {
                     if !Task.isCancelled {
                         await self?.failCurrentSession(
                             generation: generation,
-                            failure: Self.mapProviderError(error)
+                            failure: Self.mapProviderError(error),
+                            origin: .pcmPump
                         )
                     }
                     return
@@ -537,12 +577,12 @@ actor SystemAudioService: InterviewAudioService {
                         sink: sink
                     )
                 case .failure(let failure):
-                    await self?.failCurrentSession(generation: generation, failure: failure)
+                    await self?.failCurrentSession(generation: generation, failure: failure, origin: .activity)
                     return
                 }
             }
             if !Task.isCancelled {
-                await self?.failCurrentSession(generation: generation, failure: .capture)
+                await self?.failCurrentSession(generation: generation, failure: .capture, origin: .activity)
             }
         }
 
@@ -553,17 +593,18 @@ actor SystemAudioService: InterviewAudioService {
                     await self?.handleTranscriptEvent(event, generation: generation, sink: sink)
                 }
                 if !Task.isCancelled {
-                    await self?.failCurrentSession(generation: generation, failure: .analysis)
+                    await self?.failCurrentSession(generation: generation, failure: .analysis, origin: .transcript)
                 }
             } catch is CancellationError {
                 if !Task.isCancelled {
-                    await self?.failCurrentSession(generation: generation, failure: .analysis)
+                    await self?.failCurrentSession(generation: generation, failure: .analysis, origin: .transcript)
                 }
             } catch {
                 if !Task.isCancelled {
                     await self?.failCurrentSession(
                         generation: generation,
-                        failure: Self.mapProviderError(error)
+                        failure: Self.mapProviderError(error),
+                        origin: .transcript
                     )
                 }
             }
