@@ -150,3 +150,13 @@ Reviewed `main` at `23e425459208efd53dccef1394f9ce23b0f99a6b`. Linux and macOS c
 **Closure test.** Use the final dispatch guard to trigger A’s write and wait for confirmed readability before returning true. Require B to reject the ambiguous selection and recover. Cover the interval through the stdin write, retiring the child if output cannot be attributed safely.
 
 **Evidence.** A Linux two-pipe model retired the stream in 100/100 pre-drain trials and accepted A’s ID in 100/100 forced in-guard trials. Swift was unavailable locally. Merged `main` passed [Linux CI](https://github.com/rizkydarm/InterviewHelper/actions/runs/53003411048) and [macOS CI including app tests](https://github.com/rizkydarm/InterviewHelper/actions/runs/53003411001).
+
+## Re-review round 7 · P1-10 · `0fcc2e5`
+
+**HOLD · M2 · High.** PR #34 closes the final-guard race. The writer now advances the epoch after the last stdin byte. Test 1C triggers A’s late output at `beforeStdinWrite`, which runs **before** the final stdout drain (`ACPClientTests.swift:3387–3398,3417–3444`, `ACPChild.swift:361–369,527–551`).
+
+**Remaining race.** Pause B after the drain returns `EAGAIN` at `ACPChild.swift:530` and before `write` at lines 540–542. The child can put A’s untagged `n001` on stdout while `ioOrderLock` blocks the reader. B’s write completes and commits epoch 2 before unlocking. The reader then stamps A’s bytes with epoch 2 (lines 547–552, 613–618). Equality passes the gate (`ACPClient.swift:119–122,1161–1175`), so B’s textless `end_turn` can return A’s allowed ID (`ACPTurn.swift:239–259,306–309`).
+
+**Closure test.** Trigger A between the final drain and the syscall, confirm readability there, then require retirement and recovery. A conservative fix is to drain again under the same lock after the final write and before epoch commit. Preserve the prior epoch on those bytes, including partial frames. This may reject an immediate untagged B reply, so test that tradeoff too.
+
+**Evidence.** A Linux two-pipe model with a separate child process retired 100/100 pre-drain trials, accepted A’s ID in 100/100 forced gap trials and retired 100/100 with the extra drain. Swift was unavailable locally. [PR #34 checks](https://github.com/rizkydarm/InterviewHelper/pull/34/checks) and [merged Linux CI](https://github.com/rizkydarm/InterviewHelper/actions/runs/53014526480) passed. The [merged macOS run](https://github.com/rizkydarm/InterviewHelper/actions/runs/53014526432) passed the app tests and was still in progress at review time.
