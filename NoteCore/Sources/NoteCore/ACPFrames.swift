@@ -159,6 +159,16 @@ public enum ACPFrame: Sendable, Equatable {
     case errorResponse(id: ACPRPCID?, error: ACPRPCError)
 }
 
+public struct ACPDecodedFrame: Sendable, Equatable {
+    public let frame: ACPFrame
+    public let startTag: UInt64
+
+    public init(frame: ACPFrame, startTag: UInt64) {
+        self.frame = frame
+        self.startTag = startTag
+    }
+}
+
 public enum ACPFrameError: Error, Sendable, Equatable {
     case frameTooLarge
     case invalidUTF8
@@ -177,6 +187,7 @@ public enum ACPHandshakeError: Error, Sendable, Equatable {
 public struct ACPFrameDecoder: Sendable, Equatable {
     public let maxFrameBytes: Int
     private var buffer: [UInt8] = []
+    private var bufferedStartTag: UInt64? = nil
 
     public init(maxFrameBytes: Int = ACPProtocolConstants.defaultMaxFrameBytes) {
         self.maxFrameBytes = max(1, maxFrameBytes)
@@ -188,14 +199,19 @@ public struct ACPFrameDecoder: Sendable, Equatable {
 
     public mutating func reset() {
         buffer.removeAll(keepingCapacity: false)
+        bufferedStartTag = nil
     }
 
     public mutating func append(_ chunk: Data) throws -> [ACPFrame] {
+        try append(chunk, arrivalTag: 0).map(\.frame)
+    }
+
+    public mutating func append(_ chunk: Data, arrivalTag: UInt64) throws -> [ACPDecodedFrame] {
         guard !chunk.isEmpty else {
             return []
         }
 
-        var frames: [ACPFrame] = []
+        var frames: [ACPDecodedFrame] = []
         let bytes = Array(chunk)
         var sliceStart = 0
 
@@ -217,7 +233,15 @@ public struct ACPFrameDecoder: Sendable, Equatable {
 
                 if lineLength > maxFrameBytes {
                     buffer.removeAll(keepingCapacity: false)
+                    bufferedStartTag = nil
                     throw ACPFrameError.frameTooLarge
+                }
+
+                let frameStartTag: UInt64
+                if !buffer.isEmpty {
+                    frameStartTag = bufferedStartTag ?? arrivalTag
+                } else {
+                    frameStartTag = arrivalTag
                 }
 
                 var lineBytes: [UInt8] = []
@@ -225,6 +249,7 @@ public struct ACPFrameDecoder: Sendable, Equatable {
                 if !buffer.isEmpty {
                     lineBytes.append(contentsOf: buffer)
                     buffer.removeAll(keepingCapacity: true)
+                    bufferedStartTag = nil
                 }
                 if segmentCount > 0 {
                     lineBytes.append(contentsOf: bytes[sliceStart..<index])
@@ -241,9 +266,10 @@ public struct ACPFrameDecoder: Sendable, Equatable {
 
                 do {
                     let frame = try Self.decodeLine(Data(lineBytes))
-                    frames.append(frame)
+                    frames.append(ACPDecodedFrame(frame: frame, startTag: frameStartTag))
                 } catch {
                     buffer.removeAll(keepingCapacity: false)
+                    bufferedStartTag = nil
                     throw error
                 }
             }
@@ -255,7 +281,11 @@ public struct ACPFrameDecoder: Sendable, Equatable {
             let effectiveLimit = bytes.last == 0x0D ? maxFrameBytes + 1 : maxFrameBytes
             if buffer.count + remainingCount > effectiveLimit {
                 buffer.removeAll(keepingCapacity: false)
+                bufferedStartTag = nil
                 throw ACPFrameError.frameTooLarge
+            }
+            if buffer.isEmpty {
+                bufferedStartTag = arrivalTag
             }
             buffer.append(contentsOf: bytes[sliceStart..<bytes.count])
         }
@@ -266,6 +296,7 @@ public struct ACPFrameDecoder: Sendable, Equatable {
     public mutating func finish() throws {
         defer {
             buffer.removeAll(keepingCapacity: false)
+            bufferedStartTag = nil
         }
         guard !buffer.isEmpty else {
             return

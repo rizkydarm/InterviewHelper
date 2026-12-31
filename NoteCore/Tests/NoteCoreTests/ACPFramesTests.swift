@@ -13,6 +13,7 @@ final class ACPFramesTests: XCTestCase {
         assertSendableAndEquatable(ACPRPCError.self)
         assertSendableAndEquatable(ACPRPCErrorCategory.self)
         assertSendableAndEquatable(ACPFrame.self)
+        assertSendableAndEquatable(ACPDecodedFrame.self)
         assertSendableAndEquatable(ACPFrameError.self)
         assertSendableAndEquatable(ACPHandshakeError.self)
         assertSendableAndEquatable(ACPFrameDecoder.self)
@@ -310,5 +311,48 @@ final class ACPFramesTests: XCTestCase {
                 XCTAssertEqual(error as? ACPHandshakeError, .invalidSetModelResult)
             }
         }
+    }
+
+    func testDecoderRecordsFrameStartTagAcrossSplitChunksAndBlankLines() throws {
+        var decoder = ACPFrameDecoder(maxFrameBytes: 4096)
+
+        // Partial frame begins at tag 1, receives more bytes at tag 2, finishes at tag 2 alongside a second frame.
+        let part1 = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\","
+        let part2 = "\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hello\"}}}}"
+        let secondLine = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+
+        XCTAssertEqual(try decoder.append(Data(part1.utf8), arrivalTag: 1), [])
+        XCTAssertEqual(decoder.bufferedByteCount, part1.utf8.count)
+
+        XCTAssertEqual(try decoder.append(Data(part2.utf8), arrivalTag: 2), [])
+        XCTAssertEqual(decoder.bufferedByteCount, part1.utf8.count + part2.utf8.count)
+
+        let decoded1 = try decoder.append(Data(("\n" + secondLine).utf8), arrivalTag: 2)
+        XCTAssertEqual(decoded1.count, 2)
+        XCTAssertEqual(decoded1[0].startTag, 1)
+        XCTAssertEqual(decoded1[1].startTag, 2)
+        XCTAssertEqual(decoder.bufferedByteCount, 0)
+
+        // A lone CR followed by LF is a blank line and must NOT taint the next frame's startTag.
+        XCTAssertEqual(try decoder.append(Data("\r".utf8), arrivalTag: 3), [])
+        XCTAssertEqual(decoder.bufferedByteCount, 1)
+        let decodedAfterBlankCRLF = try decoder.append(Data(("\n" + secondLine).utf8), arrivalTag: 4)
+        XCTAssertEqual(decodedAfterBlankCRLF.count, 1)
+        XCTAssertEqual(decodedAfterBlankCRLF[0].startTag, 4)
+
+        // A real frame terminated by CR in tag 5 and LF in tag 6 preserves startTag 5.
+        let bodyOnly = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}"
+        XCTAssertEqual(try decoder.append(Data((bodyOnly + "\r").utf8), arrivalTag: 5), [])
+        let decodedCRSplit = try decoder.append(Data("\n".utf8), arrivalTag: 6)
+        XCTAssertEqual(decodedCRSplit.count, 1)
+        XCTAssertEqual(decodedCRSplit[0].startTag, 5)
+
+        // reset() clears buffered startTag state.
+        XCTAssertEqual(try decoder.append(Data(part1.utf8), arrivalTag: 7), [])
+        decoder.reset()
+        XCTAssertEqual(decoder.bufferedByteCount, 0)
+        let decodedAfterReset = try decoder.append(Data(secondLine.utf8), arrivalTag: 8)
+        XCTAssertEqual(decodedAfterReset.count, 1)
+        XCTAssertEqual(decodedAfterReset[0].startTag, 8)
     }
 }

@@ -26,19 +26,45 @@ struct ACPClientConfiguration: Sendable, Equatable {
 }
 
 actor ACPClient: ACPTransport {
+    /// Per-incarnation monotonic dispatch counter shared between stdin prompt writes and stdout frame decoding.
+    /// Incremented atomically when a prompt acquires dispatch ownership so any stdout frame whose first byte
+    /// was buffered before that dispatch carries a strictly smaller `startTag`.
+    private final class DispatchClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var epoch: UInt64 = 0
+
+        func currentEpoch() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return epoch
+        }
+
+        func advance() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            epoch &+= 1
+            return epoch
+        }
+    }
+
     /// Atomic write fence checked at the final dispatch point right before writing to child stdin.
     private final class WriteGate: @unchecked Sendable {
         private enum State {
             case open
-            case dispatched
+            case dispatched(epoch: UInt64)
             case invalidated(expired: Bool)
         }
 
         private let lock = NSLock()
         private var state: State = .open
+        private let dispatchClock: DispatchClock?
         private let canDispatch: @Sendable () -> Bool
 
-        init(canDispatch: @escaping @Sendable () -> Bool = { true }) {
+        init(
+            dispatchClock: DispatchClock? = nil,
+            canDispatch: @escaping @Sendable () -> Bool = { true }
+        ) {
+            self.dispatchClock = dispatchClock
             self.canDispatch = canDispatch
         }
 
@@ -70,8 +96,25 @@ actor ACPClient: ACPTransport {
                 state = .invalidated(expired: true)
                 return false
             }
-            state = .dispatched
+            let epoch = dispatchClock?.advance() ?? 0
+            state = .dispatched(epoch: epoch)
             return true
+        }
+
+        /// Atomically checks whether a decoded frame began before this prompt was dispatched.
+        /// If the prompt has not yet dispatched, fences the write so it never reaches child stdin.
+        func isFrameBeforeDispatch(frameStartEpoch: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            switch state {
+            case .open:
+                state = .invalidated(expired: false)
+                return true
+            case .dispatched(let dispatchEpoch):
+                return frameStartEpoch < dispatchEpoch
+            case .invalidated:
+                return true
+            }
         }
 
         var wasDispatched: Bool {
@@ -133,6 +176,7 @@ actor ACPClient: ACPTransport {
         let id: UInt64
         var commandGeneration: UInt64
         let child: any ACPChildProcess
+        let dispatchClock: DispatchClock
         var decoder: ACPFrameDecoder
         var readerTask: Task<Void, Never>?
         var phase: IncarnationPhase
@@ -173,6 +217,10 @@ actor ACPClient: ACPTransport {
 
     var activeRetiringChildCount: Int {
         retiringChildTasks.count
+    }
+
+    var bufferedDecoderByteCount: Int {
+        incarnation?.decoder.bufferedByteCount ?? 0
     }
 
     init() {
@@ -329,7 +377,7 @@ actor ACPClient: ACPTransport {
             turn: turnID
         )
 
-        let writeGate = WriteGate(canDispatch: canDispatch)
+        let writeGate = WriteGate(dispatchClock: current.dispatchClock, canDispatch: canDispatch)
         let reducer = ACPTurnReducer(
             generation: token,
             sessionID: sessionID,
@@ -485,6 +533,7 @@ actor ACPClient: ACPTransport {
             id: incarnationID,
             commandGeneration: commandGeneration,
             child: spawned.child,
+            dispatchClock: DispatchClock(),
             decoder: ACPFrameDecoder(maxFrameBytes: configuration.maxFrameBytes),
             readerTask: nil,
             phase: .handshaking(initialHandshake)
@@ -937,9 +986,10 @@ actor ACPClient: ACPTransport {
 
         switch event {
         case .stdout(let data):
-            let frames: [ACPFrame]
+            let arrivalEpoch = current.dispatchClock.currentEpoch()
+            let decodedFrames: [ACPDecodedFrame]
             do {
-                frames = try current.decoder.append(data)
+                decodedFrames = try current.decoder.append(data, arrivalTag: arrivalEpoch)
             } catch {
                 incarnation = current
                 retireIncarnation(
@@ -952,11 +1002,11 @@ actor ACPClient: ACPTransport {
             }
             incarnation = current
 
-            for frame in frames {
+            for decoded in decodedFrames {
                 guard incarnation?.id == incarnationID else {
                     return
                 }
-                handleFrame(frame, incarnationID: incarnationID)
+                handleFrame(decoded, incarnationID: incarnationID)
             }
 
         case .exited:
@@ -983,10 +1033,11 @@ actor ACPClient: ACPTransport {
         )
     }
 
-    private func handleFrame(_ frame: ACPFrame, incarnationID: UInt64) {
+    private func handleFrame(_ decoded: ACPDecodedFrame, incarnationID: UInt64) {
         guard var current = incarnation, current.id == incarnationID else {
             return
         }
+        let frame = decoded.frame
 
         switch current.phase {
         case .handshaking(let hs):
@@ -1076,10 +1127,10 @@ actor ACPClient: ACPTransport {
                 return
             }
 
-            // Reject ambiguous untagged output (or response claiming this turn's RPC ID) before B's prompt
-            // actually dispatches to child stdin, atomically fencing B's unsent write and retiring the child.
+            // Reject ambiguous untagged output (or response claiming this turn's RPC ID) whose frame began
+            // before B's prompt actually dispatched to child stdin, fencing any unsent write and retiring the child.
             if Self.isAmbiguousUnsolicitedOutput(frame, sessionID: sessionID, activeRPCID: turn.rpcID),
-               turn.writeGate.invalidateIfUnsent()
+               turn.writeGate.isFrameBeforeDispatch(frameStartEpoch: decoded.startTag)
             {
                 retireIncarnation(
                     expectedID: incarnationID,

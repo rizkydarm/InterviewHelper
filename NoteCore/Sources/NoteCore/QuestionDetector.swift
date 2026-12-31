@@ -113,15 +113,18 @@ public struct QuestionDetector: Sendable {
         var range: Range<Duration>
         var fullFingerprint: TextFingerprint
         var parts: [RangeFingerprint]
+        var successorLowerBound: Duration? = nil
     }
 
     private static let maxActivityTimelineEntries = 512
     private static let maxPendingUtterances = 16
+    private static let maxClosedUtteranceStarts = 64
     private static let activityRetentionWindow: Duration = .seconds(60)
 
     public let configuration: Configuration
 
     private var pendingUtterances: [PendingUtterance] = []
+    private var closedUtteranceStarts: [Duration] = []
     private var latestAudioTime: Duration?
     private var activityTimeline: [ActivityInterval] = []
     private var emittedHistory: [EmittedRecord] = []
@@ -132,6 +135,7 @@ public struct QuestionDetector: Sendable {
 
     public mutating func reset() {
         pendingUtterances.removeAll(keepingCapacity: false)
+        closedUtteranceStarts.removeAll(keepingCapacity: false)
         latestAudioTime = nil
         activityTimeline.removeAll(keepingCapacity: false)
         emittedHistory.removeAll(keepingCapacity: false)
@@ -476,8 +480,14 @@ public struct QuestionDetector: Sendable {
         }
         if !coveredIndices.isEmpty {
             var inheritedParts: [RangeFingerprint] = []
+            var inheritedSuccessorBound: Duration? = earliestClosedSuccessor(after: segment.range)
             for idx in coveredIndices {
                 inheritedParts.append(contentsOf: pendingUtterances[idx].parts)
+                if let bound = pendingUtterances[idx].successorLowerBound,
+                   bound > segment.range.lowerBound
+                {
+                    inheritedSuccessorBound = Self.earlierBound(inheritedSuccessorBound, bound)
+                }
             }
             inheritedParts.append(incomingRecord)
             for idx in coveredIndices.reversed() {
@@ -488,7 +498,8 @@ public struct QuestionDetector: Sendable {
                     text: segment.text,
                     range: segment.range,
                     fullFingerprint: fingerprint,
-                    parts: inheritedParts
+                    parts: inheritedParts,
+                    successorLowerBound: inheritedSuccessorBound
                 )
             )
             return true
@@ -505,11 +516,13 @@ public struct QuestionDetector: Sendable {
         // 3. Check predecessor (last pending with lowerBound <= segment.range.lowerBound).
         if let predIndex = pendingUtterances.lastIndex(where: { $0.range.lowerBound <= segment.range.lowerBound }) {
             var pred = pendingUtterances[predIndex]
+            let blockedByRemovedSuccessor = pred.successorLowerBound.map { segment.range.lowerBound >= $0 } ?? false
             if segment.range.lowerBound >= pred.range.upperBound {
                 // Disjoint after predecessor.
                 let gap = segment.range.lowerBound - pred.range.upperBound
                 let combinedDuration = segment.range.upperBound - pred.range.lowerBound
-                let canMerge = gap <= configuration.maxMergeGap
+                let canMerge = !blockedByRemovedSuccessor
+                    && gap <= configuration.maxMergeGap
                     && combinedDuration <= configuration.maxUtteranceDuration
                     && !Self.isCompletedStatement(pred.text)
                     && !(Self.isQuestionEnding(pred.text) && gap >= configuration.silenceThreshold)
@@ -521,19 +534,24 @@ public struct QuestionDetector: Sendable {
                     pred.range = mergedRange
                     pred.fullFingerprint = TextFingerprint(normalizedText: mergedNorm)
                     pred.parts.append(incomingRecord)
+                    pred.successorLowerBound = Self.earlierBound(
+                        pred.successorLowerBound,
+                        earliestClosedSuccessor(after: mergedRange)
+                    )
                     pendingUtterances[predIndex] = pred
                     return true
                 }
                 // Close completed statements that cannot merge forward; retain unresolved ranges.
                 if Self.isCompletedStatement(pred.text) {
-                    pendingUtterances.remove(at: predIndex)
+                    removePendingPreservingBoundary(at: predIndex)
                 }
             } else if segment.range.upperBound > pred.range.upperBound {
                 // Partial overlap extending forward.
                 let overlap = pred.range.upperBound - segment.range.lowerBound
                 let existingNormalized = Self.normalizeForDeduplication(pred.text)
                 let combinedDuration = segment.range.upperBound - pred.range.lowerBound
-                if normalized.hasPrefix(existingNormalized)
+                if !blockedByRemovedSuccessor
+                    && normalized.hasPrefix(existingNormalized)
                     && combinedDuration <= configuration.maxUtteranceDuration
                     && !Self.isCompletedStatement(pred.text)
                 {
@@ -544,10 +562,15 @@ public struct QuestionDetector: Sendable {
                         text: segment.text,
                         range: mergedRange,
                         fullFingerprint: fingerprint,
-                        parts: mergedParts
+                        parts: mergedParts,
+                        successorLowerBound: Self.earlierBound(
+                            pred.successorLowerBound,
+                            earliestClosedSuccessor(after: mergedRange)
+                        )
                     )
                     return true
-                } else if overlap <= .milliseconds(100)
+                } else if !blockedByRemovedSuccessor
+                    && overlap <= .milliseconds(100)
                     && combinedDuration <= configuration.maxUtteranceDuration
                     && !Self.isCompletedStatement(pred.text)
                     && !Self.isQuestionEnding(pred.text)
@@ -559,13 +582,17 @@ public struct QuestionDetector: Sendable {
                     pred.range = mergedRange
                     pred.fullFingerprint = TextFingerprint(normalizedText: mergedNorm)
                     pred.parts.append(incomingRecord)
+                    pred.successorLowerBound = Self.earlierBound(
+                        pred.successorLowerBound,
+                        earliestClosedSuccessor(after: mergedRange)
+                    )
                     pendingUtterances[predIndex] = pred
                     return true
                 } else {
                     // Overlap blocked by completed-statement, duration, or question boundary guard.
                     // Retain unresolved question predecessor; drop closed non-question predecessor.
                     if !Self.isQuestionEnding(pred.text) {
-                        pendingUtterances.remove(at: predIndex)
+                        removePendingPreservingBoundary(at: predIndex)
                     }
                 }
             }
@@ -574,10 +601,13 @@ public struct QuestionDetector: Sendable {
         // 4. Out-of-order earlier final arriving before an existing successor in pendingUtterances.
         if let succIndex = pendingUtterances.firstIndex(where: { $0.range.lowerBound > segment.range.lowerBound }) {
             var succ = pendingUtterances[succIndex]
+            let closedBeforeSucc = earliestClosedSuccessor(after: segment.range)
+            let blockedByRemovedSuccessor = closedBeforeSucc.map { $0 < succ.range.lowerBound } ?? false
             if segment.range.upperBound <= succ.range.lowerBound {
                 let gap = succ.range.lowerBound - segment.range.upperBound
                 let combinedDuration = succ.range.upperBound - segment.range.lowerBound
-                let canMergeWithSuccessor = gap <= configuration.maxMergeGap
+                let canMergeWithSuccessor = !blockedByRemovedSuccessor
+                    && gap <= configuration.maxMergeGap
                     && combinedDuration <= configuration.maxUtteranceDuration
                     && !Self.isCompletedStatement(segment.text)
                     && !(Self.isQuestionEnding(segment.text) && gap >= configuration.silenceThreshold)
@@ -595,7 +625,8 @@ public struct QuestionDetector: Sendable {
             } else if segment.range.upperBound < succ.range.upperBound {
                 let overlap = segment.range.upperBound - succ.range.lowerBound
                 let combinedDuration = succ.range.upperBound - segment.range.lowerBound
-                let canMergeOverlap = overlap <= .milliseconds(100)
+                let canMergeOverlap = !blockedByRemovedSuccessor
+                    && overlap <= .milliseconds(100)
                     && combinedDuration <= configuration.maxUtteranceDuration
                     && !Self.isCompletedStatement(segment.text)
                     && !Self.isQuestionEnding(segment.text)
@@ -618,7 +649,8 @@ public struct QuestionDetector: Sendable {
                 text: segment.text,
                 range: segment.range,
                 fullFingerprint: fingerprint,
-                parts: [incomingRecord]
+                parts: [incomingRecord],
+                successorLowerBound: earliestClosedSuccessor(after: segment.range)
             )
         )
         return true
@@ -661,6 +693,63 @@ public struct QuestionDetector: Sendable {
         }
     }
 
+    private static func earlierBound(_ lhs: Duration?, _ rhs: Duration?) -> Duration? {
+        switch (lhs, rhs) {
+        case let (a?, b?):
+            return min(a, b)
+        case let (a?, nil):
+            return a
+        case let (nil, b?):
+            return b
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    private mutating func recordClosedUtteranceStart(_ lowerBound: Duration) {
+        if let existingIndex = closedUtteranceStarts.firstIndex(where: { $0 >= lowerBound }) {
+            if closedUtteranceStarts[existingIndex] == lowerBound {
+                return
+            }
+            closedUtteranceStarts.insert(lowerBound, at: existingIndex)
+        } else {
+            closedUtteranceStarts.append(lowerBound)
+        }
+        if closedUtteranceStarts.count > Self.maxClosedUtteranceStarts {
+            closedUtteranceStarts.removeFirst(closedUtteranceStarts.count - Self.maxClosedUtteranceStarts)
+        }
+    }
+
+    private func earliestClosedSuccessor(after range: Range<Duration>) -> Duration? {
+        closedUtteranceStarts.first { $0 > range.lowerBound }
+    }
+
+    private mutating func removePendingPreservingBoundary(at index: Int) {
+        let removed = pendingUtterances.remove(at: index)
+        recordClosedUtteranceStart(removed.range.lowerBound)
+        if index > 0 {
+            let bound = Self.earlierBound(removed.range.lowerBound, removed.successorLowerBound)
+            pendingUtterances[index - 1].successorLowerBound = Self.earlierBound(
+                pendingUtterances[index - 1].successorLowerBound,
+                bound
+            )
+        }
+    }
+
+    private mutating func preserveRemovedSuccessorBoundary(
+        _ removed: PendingUtterance,
+        into remaining: inout [PendingUtterance]
+    ) {
+        recordClosedUtteranceStart(removed.range.lowerBound)
+        if !remaining.isEmpty {
+            let bound = Self.earlierBound(removed.range.lowerBound, removed.successorLowerBound)
+            remaining[remaining.count - 1].successorLowerBound = Self.earlierBound(
+                remaining[remaining.count - 1].successorLowerBound,
+                bound
+            )
+        }
+    }
+
     private mutating func evaluateNextPending(at detectedAt: ContinuousClock.Instant) -> DetectedQuestion? {
         var emitted: DetectedQuestion?
         var remaining: [PendingUtterance] = []
@@ -671,10 +760,11 @@ public struct QuestionDetector: Sendable {
             let nextLowerBound: Duration? = (index + 1 < pendingUtterances.count)
                 ? pendingUtterances[index + 1].range.lowerBound
                 : nil
+            let upperLimit = Self.earlierBound(current.successorLowerBound, nextLowerBound)
 
             if let silence = qualifyingSilence(
                 after: current.range,
-                upperLimit: nextLowerBound,
+                upperLimit: upperLimit,
                 detectedEnd: detectedAt
             ) {
                 if Self.isQuestionEnding(current.text) {
@@ -690,10 +780,12 @@ public struct QuestionDetector: Sendable {
                                 parts: current.parts
                             )
                         )
+                        preserveRemovedSuccessorBoundary(current, into: &remaining)
                         emitted = detected
                         continue
                     }
                 } else if Self.isCompletedStatement(current.text) {
+                    preserveRemovedSuccessorBoundary(current, into: &remaining)
                     continue
                 }
             }
@@ -702,6 +794,7 @@ public struct QuestionDetector: Sendable {
             if !Self.isQuestionEnding(current.text),
                hasUnbrokenSilence(after: current.range.upperBound, atLeast: configuration.maxMergeGap)
             {
+                preserveRemovedSuccessorBoundary(current, into: &remaining)
                 continue
             }
 
@@ -722,10 +815,11 @@ public struct QuestionDetector: Sendable {
             let nextLowerBound: Duration? = (index + 1 < pendingUtterances.count)
                 ? pendingUtterances[index + 1].range.lowerBound
                 : nil
+            let upperLimit = Self.earlierBound(current.successorLowerBound, nextLowerBound)
 
             if let silence = qualifyingSilence(
                 after: current.range,
-                upperLimit: nextLowerBound,
+                upperLimit: upperLimit,
                 detectedEnd: detectedAt
             ) {
                 if Self.isQuestionEnding(current.text) {
@@ -740,11 +834,13 @@ public struct QuestionDetector: Sendable {
                             parts: current.parts
                         )
                     )
+                    preserveRemovedSuccessorBoundary(current, into: &remaining)
                     detectedList.append(detected)
                     continue
                 }
 
                 if Self.isCompletedStatement(current.text) {
+                    preserveRemovedSuccessorBoundary(current, into: &remaining)
                     continue
                 }
             }
@@ -753,6 +849,7 @@ public struct QuestionDetector: Sendable {
             if !Self.isQuestionEnding(current.text),
                hasUnbrokenSilence(after: current.range.upperBound, atLeast: configuration.maxMergeGap)
             {
+                preserveRemovedSuccessorBoundary(current, into: &remaining)
                 continue
             }
 
