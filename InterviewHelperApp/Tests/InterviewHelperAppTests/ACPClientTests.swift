@@ -3536,4 +3536,609 @@ final class ACPClientTests: XCTestCase {
             await client.stop(generation: 2)
         }
     }
+
+    func testM2DrainToWriteGapAndPostWriteDrainTradeoff() async throws {
+        let (_, request) = sampleNotesAndRequest()
+
+        final class GapRaceLiveFactory: ACPChildFactory, @unchecked Sendable {
+            private let lock = NSLock()
+            private let script0Path: String
+            private let script1Path: String
+            private let child0BeforeCapture: (@Sendable () -> Void)?
+            private let child0BeforeStdinWriteSyscall: (@Sendable () -> Void)?
+            private let child0AfterFinalStdinWrite: (@Sendable () -> Void)?
+            private var spawns = 0
+            private var firstClock: ACPDispatchClock?
+
+            init(
+                script0Path: String,
+                script1Path: String,
+                child0BeforeCapture: (@Sendable () -> Void)? = nil,
+                child0BeforeStdinWriteSyscall: (@Sendable () -> Void)? = nil,
+                child0AfterFinalStdinWrite: (@Sendable () -> Void)? = nil
+            ) {
+                self.script0Path = script0Path
+                self.script1Path = script1Path
+                self.child0BeforeCapture = child0BeforeCapture
+                self.child0BeforeStdinWriteSyscall = child0BeforeStdinWriteSyscall
+                self.child0AfterFinalStdinWrite = child0AfterFinalStdinWrite
+            }
+
+            var spawnCount: Int { lock.withLock { spawns } }
+            var child0Clock: ACPDispatchClock? { lock.withLock { firstClock } }
+
+            func resolveExecutable(preferredPath: String?) -> String? {
+                preferredPath ?? script0Path
+            }
+
+            func spawn(executablePath: String) throws -> ACPChildSpawnResult {
+                let index = lock.withLock { () -> Int in
+                    let current = spawns
+                    spawns += 1
+                    return current
+                }
+                let path = index == 0 ? script0Path : script1Path
+                let factory = LiveACPChildFactory(
+                    beforeStdoutCapture: index == 0 ? child0BeforeCapture : nil,
+                    beforeStdinWriteSyscall: index == 0 ? child0BeforeStdinWriteSyscall : nil,
+                    afterFinalStdinWrite: index == 0 ? child0AfterFinalStdinWrite : nil
+                )
+                let result = try factory.spawn(executablePath: path)
+                if index == 0 {
+                    lock.withLock {
+                        firstClock = result.child.dispatchClock
+                    }
+                }
+                return result
+            }
+        }
+
+        func makeRecoveryChild1Script(sessionID: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.96}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+            exec sleep 60
+            """
+        }
+
+        func makeFullUntaggedGapScript(sessionID: String, triggerPath: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+            while [ ! -f "\(triggerPath)" ]; do
+                sleep 0.01
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n'
+
+            IFS= read -r p2
+            pid2=$(extract_id "$p2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+            exec sleep 60
+            """
+        }
+
+        func makePartialUntaggedGapScript(sessionID: String, trigger1Path: String, trigger2Path: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+            while [ ! -f "\(trigger1Path)" ]; do
+                sleep 0.01
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk",'
+
+            IFS= read -r p2
+            pid2=$(extract_id "$p2")
+            while [ ! -f "\(trigger2Path)" ]; do
+                sleep 0.01
+            done
+            printf '"content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+            exec sleep 60
+            """
+        }
+
+        func makeImmediateUntaggedBScript(sessionID: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+            IFS= read -r p2
+            pid2=$(extract_id "$p2")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.97}"}}}}\\n{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+            exec sleep 60
+            """
+        }
+
+        func makeTaggedGapScript(sessionID: String, trigger1Path: String, trigger2Path: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+            while [ ! -f "\(trigger1Path)" ]; do
+                sleep 0.01
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","rpcId":%s,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n' "$pid1"
+
+            IFS= read -r p2
+            pid2=$(extract_id "$p2")
+            while [ ! -f "\(trigger2Path)" ]; do
+                sleep 0.01
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.97}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+            exec sleep 60
+            """
+        }
+
+        let script1URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r7-child1-\(UUID().uuidString).sh")
+        try makeRecoveryChild1Script(sessionID: "sess-live-r7-1").write(to: script1URL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1URL.path)
+        defer { try? FileManager.default.removeItem(at: script1URL) }
+
+        // 2A. Round-7 closure test (full untagged frame in drain-to-write gap):
+        //     Triggers A's late untagged n001 AFTER pre-write drain returned EAGAIN and BEFORE
+        //     the stdin write syscall while `ioOrderLock` blocks `handleStdoutReadable()`.
+        //     Confirms pipe readability there, then requires post-write drain at prior epoch 1
+        //     before epoch 2 commit -> B rejects with protocolFailure and recovers on child 1.
+        do {
+            let triggerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2a-trigger-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2a-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: triggerURL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makeFullUntaggedGapScript(sessionID: "sess-live-r7-2a", triggerPath: triggerURL.path)
+                .write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armBeforeSyscall = LockedBox(false)
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let gapReadabilityConfirmed = LockedBox(false)
+
+            let factory = GapRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldSignal = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldSignal {
+                        readabilitySem.signal()
+                    }
+                },
+                child0BeforeStdinWriteSyscall: {
+                    let shouldTrigger = armBeforeSyscall.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldTrigger {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: triggerURL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        gapReadabilityConfirmed.withLock { $0 = confirmed }
+                    }
+                }
+            )
+
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000])
+            )
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            var iter = stream.makeAsyncIterator()
+            while let st = await iter.next() {
+                if st == .ready { break }
+            }
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+            XCTAssertEqual(clock0.currentEpoch(), 1)
+
+            armBeforeSyscall.withLock { $0 = true }
+            do {
+                let selection = try await client.match(request)
+                XCTFail("Turn B must never publish A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+            XCTAssertTrue(
+                gapReadabilityConfirmed.withLock { $0 },
+                "Must confirm A's stdout readability between final pre-write drain and stdin write syscall"
+            )
+
+            var recoveredReady = false
+            while let st = await iter.next() {
+                if st == .ready {
+                    recoveredReady = true
+                    break
+                }
+            }
+            XCTAssertTrue(recoveredReady)
+            XCTAssertEqual(factory.spawnCount, 2)
+
+            let turnC = try await client.match(request)
+            XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+            await client.stop(generation: 2)
+        }
+
+        // 2B. Round-7 partial-frame closure test:
+        //     A's partial untagged frame (no LF) arrives between pre-write drain and stdin write
+        //     syscall (confirmed readable there) and is drained by post-write drain at epoch 1.
+        //     Its completion LF + B's textless end_turn arrive strictly AFTER epoch 2 commits.
+        //     Prior epoch 1 must be preserved across the partial frame -> retire + recover.
+        do {
+            let trigger1URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2b-t1-\(UUID().uuidString)")
+            let trigger2URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2b-t2-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2b-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: trigger1URL)
+                try? FileManager.default.removeItem(at: trigger2URL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makePartialUntaggedGapScript(
+                sessionID: "sess-live-r7-2b",
+                trigger1Path: trigger1URL.path,
+                trigger2Path: trigger2URL.path
+            ).write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armBeforeSyscall = LockedBox(false)
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let gapReadabilityConfirmed = LockedBox(false)
+
+            let factory = GapRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldSignal = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldSignal {
+                        readabilitySem.signal()
+                    }
+                },
+                child0BeforeStdinWriteSyscall: {
+                    let shouldTrigger = armBeforeSyscall.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldTrigger {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: trigger1URL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        gapReadabilityConfirmed.withLock { $0 = confirmed }
+                    }
+                }
+            )
+
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000])
+            )
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            var iter = stream.makeAsyncIterator()
+            while let st = await iter.next() {
+                if st == .ready { break }
+            }
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+            XCTAssertEqual(clock0.currentEpoch(), 1)
+
+            armBeforeSyscall.withLock { $0 = true }
+            let turnBTask = Task { try await client.match(request) }
+
+            let bCommittedBeforeSuffix = await Self.waitUntilCondition(timeout: .seconds(3)) {
+                clock0.currentEpoch() >= 2
+            }
+            XCTAssertTrue(bCommittedBeforeSuffix, "Epoch 2 must commit after draining partial prefix at epoch 1")
+            try Data("go".utf8).write(to: trigger2URL)
+
+            do {
+                let selection = try await turnBTask.value
+                XCTFail("Turn B must never publish A's partial-frame ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+            XCTAssertTrue(
+                gapReadabilityConfirmed.withLock { $0 },
+                "Must confirm A's partial-frame stdout readability between pre-write drain and stdin write syscall"
+            )
+
+            var recoveredReady = false
+            while let st = await iter.next() {
+                if st == .ready {
+                    recoveredReady = true
+                    break
+                }
+            }
+            XCTAssertTrue(recoveredReady)
+            XCTAssertEqual(factory.spawnCount, 2)
+
+            let turnC = try await client.match(request)
+            XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+            await client.stop(generation: 2)
+        }
+
+        // 2C. Immediate untagged B reply tradeoff test:
+        //     No late A output exists. Child 0 replies immediately to B's prompt with B's own
+        //     untagged n003 chunk + end_turn BEFORE the post-write drain executes.
+        //     The conservative post-write drain stamps those bytes at prior epoch 1, rejecting B
+        //     with protocolFailure, retiring child 0, and recovering cleanly on child 1.
+        do {
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2c-child0-\(UUID().uuidString).sh")
+            defer { try? FileManager.default.removeItem(at: script0URL) }
+            try makeImmediateUntaggedBScript(sessionID: "sess-live-r7-2c")
+                .write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armBeforeSyscall = LockedBox(false)
+            let armAfterFinalWrite = LockedBox(false)
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let immediateBReplyConfirmed = LockedBox(false)
+
+            let factory = GapRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldSignal = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldSignal {
+                        readabilitySem.signal()
+                    }
+                },
+                child0BeforeStdinWriteSyscall: {
+                    let shouldArm = armBeforeSyscall.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldArm {
+                        armCapture.withLock { $0 = true }
+                    }
+                },
+                child0AfterFinalStdinWrite: {
+                    let shouldWait = armAfterFinalWrite.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldWait {
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        immediateBReplyConfirmed.withLock { $0 = confirmed }
+                    }
+                }
+            )
+
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000])
+            )
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            var iter = stream.makeAsyncIterator()
+            while let st = await iter.next() {
+                if st == .ready { break }
+            }
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+            XCTAssertEqual(clock0.currentEpoch(), 1)
+
+            armBeforeSyscall.withLock { $0 = true }
+            armAfterFinalWrite.withLock { $0 = true }
+            do {
+                let selection = try await client.match(request)
+                XCTFail("Conservative post-write drain should reject immediate untagged B reply (\(selection.matchedID.rawValue)) with protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+            XCTAssertTrue(
+                immediateBReplyConfirmed.withLock { $0 },
+                "Must confirm B's immediate untagged reply became readable before post-write drain"
+            )
+
+            var recoveredReady = false
+            while let st = await iter.next() {
+                if st == .ready {
+                    recoveredReady = true
+                    break
+                }
+            }
+            XCTAssertTrue(recoveredReady)
+            XCTAssertEqual(factory.spawnCount, 2)
+
+            let turnC = try await client.match(request)
+            XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+            await client.stop(generation: 2)
+        }
+
+        // 2D. Positive control in drain-to-write gap:
+        //     A's late chunk EXPLICITLY TAGGED with A's rpcId arrives between pre-write drain and
+        //     stdin write syscall (confirmed readable there). Post-write drain stamps it at epoch 1;
+        //     ACPClient ignores the tagged old chunk and B's post-commit untagged reply succeeds
+        //     with n003 on the SAME child.
+        do {
+            let trigger1URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2d-t1-\(UUID().uuidString)")
+            let trigger2URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2d-t2-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r7-2d-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: trigger1URL)
+                try? FileManager.default.removeItem(at: trigger2URL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makeTaggedGapScript(
+                sessionID: "sess-live-r7-2d",
+                trigger1Path: trigger1URL.path,
+                trigger2Path: trigger2URL.path
+            ).write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armBeforeSyscall = LockedBox(false)
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let gapReadabilityConfirmed = LockedBox(false)
+
+            let factory = GapRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldSignal = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldSignal {
+                        readabilitySem.signal()
+                    }
+                },
+                child0BeforeStdinWriteSyscall: {
+                    let shouldTrigger = armBeforeSyscall.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldTrigger {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: trigger1URL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        gapReadabilityConfirmed.withLock { $0 = confirmed }
+                    }
+                }
+            )
+
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000)
+            )
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            _ = await waitForStatus(.ready, in: stream)
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+            XCTAssertEqual(clock0.currentEpoch(), 1)
+
+            armBeforeSyscall.withLock { $0 = true }
+            let turnBTask = Task { try await client.match(request) }
+
+            let bCommitted = await Self.waitUntilCondition(timeout: .seconds(3)) {
+                clock0.currentEpoch() >= 2
+            }
+            XCTAssertTrue(bCommitted)
+            try Data("go".utf8).write(to: trigger2URL)
+
+            let turnB = try await turnBTask.value
+            XCTAssertEqual(turnB.matchedID.rawValue, "n003")
+            XCTAssertTrue(gapReadabilityConfirmed.withLock { $0 })
+            XCTAssertEqual(factory.spawnCount, 1)
+            await client.stop(generation: 2)
+        }
+    }
 }

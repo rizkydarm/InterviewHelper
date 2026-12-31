@@ -153,15 +153,21 @@ struct LiveACPChildFactory: ACPChildFactory {
     let discovery: ACPExecutableDiscovery
     let beforeStdoutCapture: (@Sendable () -> Void)?
     let beforeStdinWrite: (@Sendable () -> Void)?
+    let beforeStdinWriteSyscall: (@Sendable () -> Void)?
+    let afterFinalStdinWrite: (@Sendable () -> Void)?
 
     init(
         discovery: ACPExecutableDiscovery = ACPExecutableDiscovery(),
         beforeStdoutCapture: (@Sendable () -> Void)? = nil,
-        beforeStdinWrite: (@Sendable () -> Void)? = nil
+        beforeStdinWrite: (@Sendable () -> Void)? = nil,
+        beforeStdinWriteSyscall: (@Sendable () -> Void)? = nil,
+        afterFinalStdinWrite: (@Sendable () -> Void)? = nil
     ) {
         self.discovery = discovery
         self.beforeStdoutCapture = beforeStdoutCapture
         self.beforeStdinWrite = beforeStdinWrite
+        self.beforeStdinWriteSyscall = beforeStdinWriteSyscall
+        self.afterFinalStdinWrite = afterFinalStdinWrite
     }
 
     func resolveExecutable(preferredPath: String?) -> String? {
@@ -186,7 +192,9 @@ struct LiveACPChildFactory: ACPChildFactory {
                 executablePath: executablePath,
                 workingDirectoryURL: dirURL,
                 beforeStdoutCapture: beforeStdoutCapture,
-                beforeStdinWrite: beforeStdinWrite
+                beforeStdinWrite: beforeStdinWrite,
+                beforeStdinWriteSyscall: beforeStdinWriteSyscall,
+                afterFinalStdinWrite: afterFinalStdinWrite
             )
             return ACPChildSpawnResult(child: child, workingDirectoryPath: dirURL.path)
         } catch {
@@ -231,6 +239,8 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
     private let continuation: AsyncStream<ACPChildEvent>.Continuation
     private let beforeStdoutCapture: (@Sendable () -> Void)?
     private let beforeStdinWrite: (@Sendable () -> Void)?
+    private let beforeStdinWriteSyscall: (@Sendable () -> Void)?
+    private let afterFinalStdinWrite: (@Sendable () -> Void)?
     private let clock = ACPDispatchClock()
     private let ioOrderLock = NSLock()
     private let lock = NSLock()
@@ -250,7 +260,9 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         executablePath: String,
         workingDirectoryURL: URL,
         beforeStdoutCapture: (@Sendable () -> Void)? = nil,
-        beforeStdinWrite: (@Sendable () -> Void)? = nil
+        beforeStdinWrite: (@Sendable () -> Void)? = nil,
+        beforeStdinWriteSyscall: (@Sendable () -> Void)? = nil,
+        afterFinalStdinWrite: (@Sendable () -> Void)? = nil
     ) throws {
         let (stream, continuation) = AsyncStream<ACPChildEvent>.makeStream()
         self.events = stream
@@ -258,6 +270,8 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         self.workingDirectoryURL = workingDirectoryURL
         self.beforeStdoutCapture = beforeStdoutCapture
         self.beforeStdinWrite = beforeStdinWrite
+        self.beforeStdinWriteSyscall = beforeStdinWriteSyscall
+        self.afterFinalStdinWrite = afterFinalStdinWrite
 
         let process = Process()
         let stdinPipe = Pipe()
@@ -476,8 +490,10 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
 
     /// Writes `data` to nonblocking `stdinFD`, covering the entire interval through the final
     /// stdin write: before every write attempt, drains any already-readable stdout bytes under
-    /// `ioOrderLock` at the prior epoch, and only invokes `onCommitLocked` (advancing the epoch)
-    /// under `ioOrderLock` after the final byte has entered the kernel stdin pipe.
+    /// `ioOrderLock` at the prior epoch; after the final byte enters the kernel stdin pipe, drains
+    /// stdout again under the same `ioOrderLock` at the prior epoch (preserving prior-epoch tagging
+    /// including partial frames across the drain-to-write gap); and only then invokes
+    /// `onCommitLocked` (advancing the epoch) before releasing `ioOrderLock`.
     private func writeAllInterruptibleOrdered(
         _ data: Data,
         onCommitLocked: () -> Void
@@ -536,6 +552,7 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
 
                 let pointer = baseAddress.advanced(by: offset)
                 let remaining = totalCount - offset
+                beforeStdinWriteSyscall?()
                 #if canImport(Darwin)
                 let written = Darwin.write(stdinFD, pointer, remaining)
                 #elseif canImport(Glibc)
@@ -547,6 +564,16 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
                 if written > 0 {
                     offset += written
                     if offset >= totalCount {
+                        afterFinalStdinWrite?()
+                        // Drain again under the same lock after the final write and before epoch
+                        // commit so any bytes written by the child in the drain-to-write gap
+                        // (including partial frames) retain `priorEpoch`.
+                        let postWritePending = drainStdoutNonBlockingLocked()
+                        emitDrainedStdoutLocked(postWritePending, captureEpoch: priorEpoch)
+                        if postWritePending.sawEOF || postWritePending.overflowed {
+                            ioOrderLock.unlock()
+                            throw MatchTransportError.processFailed
+                        }
                         onCommitLocked()
                         ioOrderLock.unlock()
                         return
