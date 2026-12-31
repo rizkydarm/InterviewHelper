@@ -81,18 +81,42 @@ struct ACPExecutableDiscovery: Sendable {
     }
 }
 
+/// Per-child monotonic ordering clock shared between stdout capture (before `AsyncStream` enqueue)
+/// and stdin prompt dispatch (`WriteGate.tryAcquireForDispatch`).
+/// Safety invariant for `@unchecked Sendable`: `epoch` is guarded exclusively by `lock`.
+final class ACPDispatchClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0
+
+    func currentEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return epoch
+    }
+
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        epoch &+= 1
+        return epoch
+    }
+}
+
 enum ACPChildEvent: Sendable {
-    case stdout(Data)
+    case stdout(Data, captureEpoch: UInt64? = nil)
     case exited(Int32)
 }
 
 protocol ACPChildProcess: Sendable {
     var events: AsyncStream<ACPChildEvent> { get }
+    var dispatchClock: ACPDispatchClock? { get }
     func write(_ data: Data, shouldSend: @escaping @Sendable () -> Bool) async throws
     func terminate() async
 }
 
 extension ACPChildProcess {
+    var dispatchClock: ACPDispatchClock? { nil }
+
     func write(_ data: Data) async throws {
         try await write(data, shouldSend: { true })
     }
@@ -164,10 +188,15 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
     private let wakePipe: Pipe
     private let workingDirectoryURL: URL
     private let continuation: AsyncStream<ACPChildEvent>.Continuation
+    private let clock = ACPDispatchClock()
     private let lock = NSLock()
     private let stdinQueue = DispatchQueue(label: "com.interviewnotehelper.acp.stdin", qos: .userInitiated)
     private let lifecycleQueue = DispatchQueue(label: "com.interviewnotehelper.acp.lifecycle", qos: .utility)
     private var state = State()
+
+    var dispatchClock: ACPDispatchClock? {
+        clock
+    }
 
     var processIdentifier: Int32 {
         process.processIdentifier
@@ -204,8 +233,11 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         self.wakePipe = wakePipe
 
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            // Sample the dispatch clock at capture before reading/enqueueing so stdout already
+            // readable prior to a prompt dispatch can never inherit the later prompt's epoch.
+            let captureEpoch = self?.clock.currentEpoch() ?? 0
             let data = handle.availableData
-            self?.handleStdoutRead(data, handle: handle)
+            self?.handleStdoutRead(data, captureEpoch: captureEpoch, handle: handle)
         }
 
         // Drain stderr separately and discard all content.
@@ -457,13 +489,13 @@ final class LiveACPChild: ACPChildProcess, @unchecked Sendable {
         }
     }
 
-    private func handleStdoutRead(_ data: Data, handle: FileHandle) {
+    private func handleStdoutRead(_ data: Data, captureEpoch: UInt64, handle: FileHandle) {
         if !data.isEmpty {
             let canEmit = withLock { state in
                 !state.terminated && !state.streamFinished
             }
             if canEmit {
-                continuation.yield(.stdout(data))
+                continuation.yield(.stdout(data, captureEpoch: captureEpoch))
             }
             return
         }

@@ -29,7 +29,12 @@ final class ACPClientTests: XCTestCase {
     private final class FakeACPChild: ACPChildProcess, @unchecked Sendable {
         let events: AsyncStream<ACPChildEvent>
         private let continuation: AsyncStream<ACPChildEvent>.Continuation
+        private let clock = ACPDispatchClock()
         private let lock = NSLock()
+
+        var dispatchClock: ACPDispatchClock? {
+            clock
+        }
 
         private var writtenChunks: [Data] = []
         private var writeDecoder = ACPFrameDecoder()
@@ -129,7 +134,8 @@ final class ACPClientTests: XCTestCase {
         }
 
         func emitStdout(_ data: Data) {
-            continuation.yield(.stdout(data))
+            let captureEpoch = clock.currentEpoch()
+            continuation.yield(.stdout(data, captureEpoch: captureEpoch))
         }
 
         func emitSplitStdout(_ string: String, chunkSize: Int) {
@@ -137,7 +143,8 @@ final class ACPClientTests: XCTestCase {
             var offset = 0
             while offset < bytes.count {
                 let end = min(offset + max(1, chunkSize), bytes.count)
-                continuation.yield(.stdout(Data(bytes[offset..<end])))
+                let captureEpoch = clock.currentEpoch()
+                continuation.yield(.stdout(Data(bytes[offset..<end]), captureEpoch: captureEpoch))
                 offset = end
             }
         }
@@ -2287,5 +2294,392 @@ final class ACPClientTests: XCTestCase {
         XCTAssertEqual(factory2.spawnCount, 1)
         XCTAssertFalse(child2.isTerminated)
         await client2.stop(generation: 2)
+    }
+
+    func testM2PausedReaderQueuedUntaggedSelectionBeforeBDispatchRetiresWithoutReturningATurnID() async throws {
+        let (_, request) = sampleNotesAndRequest()
+
+        // 1. Exact round-4 counterexample on one child:
+        //    Pause the reader after Turn A completes, enqueue A's complete untagged selection
+        //    into AsyncStream BEFORE Turn B dispatches, dispatch Turn B (emitting B's empty-text
+        //    end_turn behind A's queued stdout), then resume the reader.
+        //    Stdout must be tagged at capture before enqueueing so Turn B retires child 0 with
+        //    protocolFailure and NEVER publishes A's ID (n001) for B.
+        let readerPaused1 = AsyncGate()
+        let pauseNextStdout1 = LockedBox(false)
+        let promptCounter1 = LockedBox(0)
+        let turnBRPCID1 = LockedBox<ACPRPCID?>(nil)
+        let factory1 = FakeACPChildFactory { spawnIndex in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-m2-r4-\(spawnIndex)") {
+                    return
+                }
+                guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                let idStr = Self.rpcIDJSON(id)
+                if spawnIndex == 0 {
+                    let count = promptCounter1.withLock { n -> Int in
+                        n += 1
+                        return n
+                    }
+                    if count == 1 {
+                        child.emitStdout(
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-0\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.92}\"}}}}\n" +
+                            "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                        )
+                    } else {
+                        turnBRPCID1.withLock { $0 = id }
+                        // Empty-text end_turn for B queued AFTER B dispatches.
+                        child.emitStdout("{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n")
+                    }
+                } else {
+                    child.emitStdout(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-\(spawnIndex)\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n003\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.96}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    )
+                }
+            }
+        }
+
+        let client1 = ACPClient(
+            childFactory: factory1,
+            configuration: fastTestConfig(backoffNS: [10_000_000]),
+            beforeHandleChildEvent: { event in
+                guard case .stdout = event else { return }
+                let shouldPause = pauseNextStdout1.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldPause {
+                    await readerPaused1.enterAndAwaitRelease()
+                }
+            }
+        )
+
+        let stream1 = await client1.start(generation: 1, cliPath: nil)
+        var iter1 = stream1.makeAsyncIterator()
+        while let st = await iter1.next() {
+            if st == .ready { break }
+        }
+
+        let turnA1 = try await client1.match(request)
+        XCTAssertEqual(turnA1.matchedID.rawValue, "n001")
+        XCTAssertEqual(factory1.spawnCount, 1)
+
+        // Pause the reader task on a benign heartbeat so subsequent stdout remains queued in AsyncStream.
+        let child0 = try XCTUnwrap(factory1.children.first)
+        pauseNextStdout1.withLock { $0 = true }
+        child0.emitStdout(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-0\",\"update\":{\"sessionUpdate\":\"heartbeat\"}}}\n"
+        )
+        await readerPaused1.waitUntilEntered()
+
+        // Queue A's late untagged selection in AsyncStream while reader is paused and BEFORE B dispatches.
+        child0.emitStdout(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-0\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.99}\"}}}}\n"
+        )
+
+        // Dispatch Turn B on the independent write path while reader is still paused.
+        let turnBTask1 = Task { try await client1.match(request) }
+        let bDispatched1 = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            turnBRPCID1.withLock { $0 != nil }
+        }
+        XCTAssertTrue(bDispatched1, "Turn B must dispatch before resuming the paused reader")
+
+        // Resume the reader; A's queued untagged chunk must be rejected via its capture-time epoch.
+        readerPaused1.open()
+
+        do {
+            let selection = try await turnBTask1.value
+            XCTFail("Turn B must never publish A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .protocolFailure)
+        }
+
+        var recoveredReady1 = false
+        while let st = await iter1.next() {
+            if st == .ready {
+                recoveredReady1 = true
+                break
+            }
+        }
+        XCTAssertTrue(recoveredReady1)
+        XCTAssertTrue(child0.isTerminated)
+        XCTAssertEqual(factory1.spawnCount, 2)
+
+        let turnC1 = try await client1.match(request)
+        XCTAssertEqual(turnC1.matchedID.rawValue, "n003")
+        await client1.stop(generation: 2)
+
+        // 2. Positive control with paused reader:
+        //    A late chunk explicitly tagged with A's rpcId queued in AsyncStream before B dispatches
+        //    is ignored after reader resumes, and B succeeds with n003 on the SAME child.
+        struct TaggedPausedState {
+            var promptCount = 0
+            var turnARPCID: ACPRPCID?
+            var turnBRPCID: ACPRPCID?
+        }
+        let taggedState = LockedBox(TaggedPausedState())
+        let readerPaused2 = AsyncGate()
+        let pauseNextStdout2 = LockedBox(false)
+        let factory2 = FakeACPChildFactory { _ in
+            FakeACPChild { frame, child in
+                if Self.handleStandardHandshake(frame, on: child, sessionID: "sess-m2-r4-tag") {
+                    return
+                }
+                guard case .request(let id, let method, _) = frame, method == "session/prompt" else {
+                    return
+                }
+                let idStr = Self.rpcIDJSON(id)
+                let count = taggedState.withLock { s -> Int in
+                    s.promptCount += 1
+                    if s.promptCount == 1 {
+                        s.turnARPCID = id
+                    } else if s.promptCount == 2 {
+                        s.turnBRPCID = id
+                    }
+                    return s.promptCount
+                }
+                if count == 1 {
+                    child.emitStdout(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-tag\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.9}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    )
+                } else {
+                    child.emitStdout(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-tag\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n003\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.97}\"}}}}\n" +
+                        "{\"jsonrpc\":\"2.0\",\"id\":\(idStr),\"result\":{\"stopReason\":\"end_turn\"}}\n"
+                    )
+                }
+            }
+        }
+
+        let client2 = ACPClient(
+            childFactory: factory2,
+            configuration: fastTestConfig(),
+            beforeHandleChildEvent: { event in
+                guard case .stdout = event else { return }
+                let shouldPause = pauseNextStdout2.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldPause {
+                    await readerPaused2.enterAndAwaitRelease()
+                }
+            }
+        )
+        let stream2 = await client2.start(generation: 1, cliPath: nil)
+        _ = await waitForStatus(.ready, in: stream2)
+
+        let turnA2 = try await client2.match(request)
+        XCTAssertEqual(turnA2.matchedID.rawValue, "n001")
+        let turnAID2Str = Self.rpcIDJSON(try XCTUnwrap(taggedState.withLock { $0.turnARPCID }))
+        let child2 = try XCTUnwrap(factory2.children.first)
+
+        pauseNextStdout2.withLock { $0 = true }
+        child2.emitStdout(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-tag\",\"update\":{\"sessionUpdate\":\"heartbeat\"}}}\n"
+        )
+        await readerPaused2.waitUntilEntered()
+
+        child2.emitStdout(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-m2-r4-tag\",\"rpcId\":\(turnAID2Str),\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"{\\\"matched_id\\\":\\\"n001\\\",\\\"alternatives\\\":[],\\\"confidence\\\":0.99}\"}}}}\n"
+        )
+
+        let turnBTask2 = Task { try await client2.match(request) }
+        let bDispatched2 = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            taggedState.withLock { $0.turnBRPCID != nil }
+        }
+        XCTAssertTrue(bDispatched2)
+
+        readerPaused2.open()
+        let turnB2 = try await turnBTask2.value
+        XCTAssertEqual(turnB2.matchedID.rawValue, "n003")
+        XCTAssertEqual(factory2.spawnCount, 1)
+        XCTAssertFalse(child2.isTerminated)
+        await client2.stop(generation: 2)
+
+        // 3. Real LiveACPChild pipe + stdinQueue ordering test:
+        //    Real child 0 completes Turn A, emits a late untagged n001 chunk into its stdout pipe
+        //    (captured & tagged by LiveACPChild before AsyncStream enqueue), reader pauses before
+        //    handleChildEvent, Turn B dispatches on LiveACPChild's independent stdinQueue (replying
+        //    with empty-text end_turn), then reader resumes. Must retire child 0 without publishing
+        //    A's ID for B and recover on real child 1.
+        let triggerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r4-trigger-\(UUID().uuidString)")
+        let script0URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r4-child0-\(UUID().uuidString).sh")
+        let script1URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r4-child1-\(UUID().uuidString).sh")
+        defer {
+            try? FileManager.default.removeItem(at: triggerURL)
+            try? FileManager.default.removeItem(at: script0URL)
+            try? FileManager.default.removeItem(at: script1URL)
+        }
+
+        let script0 = """
+        #!/bin/sh
+        extract_id() {
+            printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+        }
+        IFS= read -r line1
+        id1=$(extract_id "$line1")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+        IFS= read -r line2
+        id2=$(extract_id "$line2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-live-r4-0"}}\\n' "$id2"
+        IFS= read -r line3
+        id3=$(extract_id "$line3")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+        IFS= read -r p1
+        pid1=$(extract_id "$p1")
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r4-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+        while [ ! -f "\(triggerURL.path)" ]; do
+            sleep 0.01
+        done
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r4-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n'
+
+        IFS= read -r p2
+        pid2=$(extract_id "$p2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+        exec sleep 60
+        """
+
+        let script1 = """
+        #!/bin/sh
+        extract_id() {
+            printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+        }
+        IFS= read -r line1
+        id1=$(extract_id "$line1")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+        IFS= read -r line2
+        id2=$(extract_id "$line2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-live-r4-1"}}\\n' "$id2"
+        IFS= read -r line3
+        id3=$(extract_id "$line3")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+        IFS= read -r p1
+        pid1=$(extract_id "$p1")
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r4-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.96}"}}}}\\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+        exec sleep 60
+        """
+
+        try script0.write(to: script0URL, atomically: true, encoding: .utf8)
+        try script1.write(to: script1URL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1URL.path)
+
+        final class TwoScriptLiveFactory: ACPChildFactory, @unchecked Sendable {
+            private let inner = LiveACPChildFactory()
+            private let lock = NSLock()
+            private let script0Path: String
+            private let script1Path: String
+            private var spawns = 0
+            private var firstClock: ACPDispatchClock?
+
+            init(script0Path: String, script1Path: String) {
+                self.script0Path = script0Path
+                self.script1Path = script1Path
+            }
+
+            var spawnCount: Int { lock.withLock { spawns } }
+            var child0Clock: ACPDispatchClock? { lock.withLock { firstClock } }
+
+            func resolveExecutable(preferredPath: String?) -> String? {
+                preferredPath ?? script0Path
+            }
+
+            func spawn(executablePath: String) throws -> ACPChildSpawnResult {
+                let index = lock.withLock { () -> Int in
+                    let current = spawns
+                    spawns += 1
+                    return current
+                }
+                let path = index == 0 ? script0Path : script1Path
+                let result = try inner.spawn(executablePath: path)
+                if index == 0 {
+                    lock.withLock {
+                        firstClock = result.child.dispatchClock
+                    }
+                }
+                return result
+            }
+        }
+
+        let liveFactory = TwoScriptLiveFactory(script0Path: script0URL.path, script1Path: script1URL.path)
+        let liveReaderPaused = AsyncGate()
+        let livePauseNextStdout = LockedBox(false)
+        let liveClient = ACPClient(
+            childFactory: liveFactory,
+            configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000]),
+            beforeHandleChildEvent: { event in
+                guard case .stdout = event else { return }
+                let shouldPause = livePauseNextStdout.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldPause {
+                    await liveReaderPaused.enterAndAwaitRelease()
+                }
+            }
+        )
+
+        let liveStream = await liveClient.start(generation: 1, cliPath: script0URL.path)
+        var liveIter = liveStream.makeAsyncIterator()
+        while let st = await liveIter.next() {
+            if st == .ready { break }
+        }
+
+        let liveTurnA = try await liveClient.match(request)
+        XCTAssertEqual(liveTurnA.matchedID.rawValue, "n001")
+        XCTAssertEqual(liveFactory.spawnCount, 1)
+        let liveClock0 = try XCTUnwrap(liveFactory.child0Clock)
+        XCTAssertEqual(liveClock0.currentEpoch(), 1)
+
+        // Trigger real child 0 to write A's late untagged chunk and pause the reader before handleChildEvent.
+        livePauseNextStdout.withLock { $0 = true }
+        try Data("go".utf8).write(to: triggerURL)
+        await liveReaderPaused.waitUntilEntered()
+
+        // Dispatch Turn B on LiveACPChild's independent stdinQueue while reader is paused.
+        let liveTurnBTask = Task { try await liveClient.match(request) }
+        let liveBDispatched = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            liveClock0.currentEpoch() >= 2
+        }
+        XCTAssertTrue(liveBDispatched, "Turn B must acquire dispatch on LiveACPChild stdinQueue before resuming reader")
+
+        // Resume reader; LiveACPChild's capture-time tag (< 2) must retire child 0 without returning n001.
+        liveReaderPaused.open()
+
+        do {
+            let selection = try await liveTurnBTask.value
+            XCTFail("Live Turn B must never publish A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .protocolFailure)
+        }
+
+        var liveRecoveredReady = false
+        while let st = await liveIter.next() {
+            if st == .ready {
+                liveRecoveredReady = true
+                break
+            }
+        }
+        XCTAssertTrue(liveRecoveredReady)
+        XCTAssertEqual(liveFactory.spawnCount, 2)
+
+        let liveTurnC = try await liveClient.match(request)
+        XCTAssertEqual(liveTurnC.matchedID.rawValue, "n003")
+        await liveClient.stop(generation: 2)
     }
 }

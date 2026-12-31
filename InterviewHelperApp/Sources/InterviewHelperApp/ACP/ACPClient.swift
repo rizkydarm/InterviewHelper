@@ -26,27 +26,6 @@ struct ACPClientConfiguration: Sendable, Equatable {
 }
 
 actor ACPClient: ACPTransport {
-    /// Per-incarnation monotonic dispatch counter shared between stdin prompt writes and stdout frame decoding.
-    /// Incremented atomically when a prompt acquires dispatch ownership so any stdout frame whose first byte
-    /// was buffered before that dispatch carries a strictly smaller `startTag`.
-    private final class DispatchClock: @unchecked Sendable {
-        private let lock = NSLock()
-        private var epoch: UInt64 = 0
-
-        func currentEpoch() -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            return epoch
-        }
-
-        func advance() -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            epoch &+= 1
-            return epoch
-        }
-    }
-
     /// Atomic write fence checked at the final dispatch point right before writing to child stdin.
     private final class WriteGate: @unchecked Sendable {
         private enum State {
@@ -57,11 +36,11 @@ actor ACPClient: ACPTransport {
 
         private let lock = NSLock()
         private var state: State = .open
-        private let dispatchClock: DispatchClock?
+        private let dispatchClock: ACPDispatchClock?
         private let canDispatch: @Sendable () -> Bool
 
         init(
-            dispatchClock: DispatchClock? = nil,
+            dispatchClock: ACPDispatchClock? = nil,
             canDispatch: @escaping @Sendable () -> Bool = { true }
         ) {
             self.dispatchClock = dispatchClock
@@ -176,7 +155,7 @@ actor ACPClient: ACPTransport {
         let id: UInt64
         var commandGeneration: UInt64
         let child: any ACPChildProcess
-        let dispatchClock: DispatchClock
+        let dispatchClock: ACPDispatchClock
         var decoder: ACPFrameDecoder
         var readerTask: Task<Void, Never>?
         var phase: IncarnationPhase
@@ -191,6 +170,7 @@ actor ACPClient: ACPTransport {
     private let configuration: ACPClientConfiguration
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let encodePrompt: @Sendable (ACPRPCID, String, String) async throws -> Data
+    private let beforeHandleChildEvent: (@Sendable (ACPChildEvent) async -> Void)?
 
     private var latestCommandGeneration: UInt64? = nil
     private var desiredCLIPath: String? = nil
@@ -232,6 +212,7 @@ actor ACPClient: ACPTransport {
         self.encodePrompt = { id, sessionID, text in
             try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
         }
+        self.beforeHandleChildEvent = nil
     }
 
     init(
@@ -242,12 +223,14 @@ actor ACPClient: ACPTransport {
         },
         encodePrompt: @escaping @Sendable (ACPRPCID, String, String) async throws -> Data = { id, sessionID, text in
             try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
-        }
+        },
+        beforeHandleChildEvent: (@Sendable (ACPChildEvent) async -> Void)? = nil
     ) {
         self.childFactory = childFactory
         self.configuration = configuration
         self.sleep = sleep
         self.encodePrompt = encodePrompt
+        self.beforeHandleChildEvent = beforeHandleChildEvent
     }
 
     // MARK: - ACPTransport lifecycle
@@ -529,20 +512,25 @@ actor ACPClient: ACPTransport {
             bufferedResult: nil,
             watchdogTask: nil
         )
+        let dispatchClock = spawned.child.dispatchClock ?? ACPDispatchClock()
         var newIncarnation = Incarnation(
             id: incarnationID,
             commandGeneration: commandGeneration,
             child: spawned.child,
-            dispatchClock: DispatchClock(),
+            dispatchClock: dispatchClock,
             decoder: ACPFrameDecoder(maxFrameBytes: configuration.maxFrameBytes),
             readerTask: nil,
             phase: .handshaking(initialHandshake)
         )
 
         let child = spawned.child
+        let beforeEvent = self.beforeHandleChildEvent
         newIncarnation.readerTask = Task {
             for await event in child.events {
                 if Task.isCancelled { break }
+                if let beforeEvent {
+                    await beforeEvent(event)
+                }
                 await self.handleChildEvent(event, incarnationID: incarnationID)
             }
             await self.handleChildStreamEnded(incarnationID: incarnationID)
@@ -985,8 +973,8 @@ actor ACPClient: ACPTransport {
         }
 
         switch event {
-        case .stdout(let data):
-            let arrivalEpoch = current.dispatchClock.currentEpoch()
+        case .stdout(let data, let captureEpoch):
+            let arrivalEpoch = captureEpoch ?? current.dispatchClock.currentEpoch()
             let decodedFrames: [ACPDecodedFrame]
             do {
                 decodedFrames = try current.decoder.append(data, arrivalTag: arrivalEpoch)
