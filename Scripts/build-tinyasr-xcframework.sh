@@ -49,15 +49,35 @@ REQUIRED_SYMBOLS=(
   _tinyasr_session_free
 )
 
+VERIFY_TMP_DIR=""
+
+cleanup_verify_tmp() {
+  if [ -n "${VERIFY_TMP_DIR}" ] && [ -d "${VERIFY_TMP_DIR}" ]; then
+    rm -rf "${VERIFY_TMP_DIR}"
+  fi
+}
+trap cleanup_verify_tmp EXIT
+
+ensure_verify_tmp_dir() {
+  if [ -z "${VERIFY_TMP_DIR}" ]; then
+    local base_tmp="${TMPDIR:-/tmp}"
+    base_tmp="${base_tmp%/}"
+    VERIFY_TMP_DIR="$(mktemp -d "${base_tmp}/tinyasr-verify.XXXXXX")"
+  fi
+}
+
 sha256_file() {
-  shasum -a 256 "$1" | awk '{print $1}'
+  local out
+  out="$(shasum -a 256 "$1")"
+  printf '%s\n' "${out%% *}"
 }
 
 find_rust_llvm_nm() {
   if command -v rustc >/dev/null 2>&1; then
-    local sysroot host candidate
+    local sysroot rustc_vv host candidate
     sysroot="$(rustc --print sysroot 2>/dev/null || true)"
-    host="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}')"
+    rustc_vv="$(rustc -vV 2>/dev/null || true)"
+    host="$(awk '/^host:/{print $2}' <<< "${rustc_vv}")"
     candidate="${sysroot}/lib/rustlib/${host}/bin/llvm-nm"
     if [ -n "${sysroot}" ] && [ -n "${host}" ] && [ -x "${candidate}" ]; then
       printf '%s\n' "${candidate}"
@@ -70,6 +90,7 @@ find_rust_llvm_nm() {
 verify_library_symbols_and_arch() {
   local lib_path="$1"
   test -f "${lib_path}"
+  ensure_verify_tmp_dir
 
   local archs
   archs="$(lipo -archs "${lib_path}")"
@@ -78,20 +99,22 @@ verify_library_symbols_and_arch() {
     exit 1
   fi
 
-  local members
-  members="$(ar t "${lib_path}")"
-  if ! printf '%s\n' "${members}" | grep -Eq '\.o$'; then
+  local members_file
+  members_file="$(mktemp "${VERIFY_TMP_DIR}/members.XXXXXX")"
+  ar t "${lib_path}" > "${members_file}"
+  if ! grep -Eq '\.o$' "${members_file}"; then
     echo "Archive ${lib_path} contains no object members." >&2
     exit 1
   fi
 
   local llvm_nm=""
   if llvm_nm="$(find_rust_llvm_nm)"; then
-    local defined_symbols
-    defined_symbols="$("${llvm_nm}" --defined-only --extern-only "${lib_path}")"
+    local symbols_file
+    symbols_file="$(mktemp "${VERIFY_TMP_DIR}/defined-symbols.XXXXXX")"
+    "${llvm_nm}" --defined-only --extern-only "${lib_path}" > "${symbols_file}"
     for sym in "${REQUIRED_SYMBOLS[@]}"; do
       local bare_sym="${sym#_}"
-      if ! printf '%s\n' "${defined_symbols}" | grep -Eq "[[:space:]][Tt][[:space:]]+_?${bare_sym}$"; then
+      if ! grep -Eq "[[:space:]][Tt][[:space:]]+_?${bare_sym}$" "${symbols_file}"; then
         echo "Missing required exported C symbol in ${lib_path}: ${sym}" >&2
         exit 1
       fi
@@ -107,11 +130,12 @@ verify_library_symbols_and_arch() {
 
   # Warm-cache / toolchain-absent fallback: verify archive symbol table strings without invoking
   # Apple nm (whose older libLTO cannot parse Rust LLVM bitcode sections in static archives).
-  local archive_strings
-  archive_strings="$(strings - "${lib_path}")"
+  local strings_file
+  strings_file="$(mktemp "${VERIFY_TMP_DIR}/archive-strings.XXXXXX")"
+  strings - "${lib_path}" > "${strings_file}"
   for sym in "${REQUIRED_SYMBOLS[@]}"; do
     local bare_sym="${sym#_}"
-    if ! printf '%s\n' "${archive_strings}" | grep -Eq "^_?${bare_sym}$"; then
+    if ! grep -Eq "^_?${bare_sym}$" "${strings_file}"; then
       echo "Missing required tinyASR C symbol in archive strings (${lib_path}): ${sym}" >&2
       exit 1
     fi
@@ -122,26 +146,52 @@ verify_library_symbols_and_arch() {
 verify_linked_binary() {
   local bin_path="$1"
   test -f "${bin_path}"
-  lipo -archs "${bin_path}" | grep -qw arm64
+  ensure_verify_tmp_dir
 
-  if otool -L "${bin_path}" | grep -qi "tinyasr"; then
+  local bin_archs
+  bin_archs="$(lipo -archs "${bin_path}")"
+  case " ${bin_archs} " in
+    *" arm64 "*) ;;
+    *)
+      echo "Expected arm64 slice in ${bin_path}, got: ${bin_archs}" >&2
+      exit 1
+      ;;
+  esac
+
+  local otool_file
+  otool_file="$(mktemp "${VERIFY_TMP_DIR}/otool.XXXXXX")"
+  otool -L "${bin_path}" > "${otool_file}"
+  if grep -qi "tinyasr" "${otool_file}"; then
     echo "tinyasr must be statically linked, not referenced as an external dylib (${bin_path})." >&2
     exit 1
   fi
 
   local llvm_nm=""
   if llvm_nm="$(find_rust_llvm_nm)"; then
-    "${llvm_nm}" --defined-only "${bin_path}" | grep -Eq "[[:space:]][Tt][[:space:]]+_?tinyasr_version$"
+    local bin_symbols_file
+    bin_symbols_file="$(mktemp "${VERIFY_TMP_DIR}/bin-llvm-nm.XXXXXX")"
+    "${llvm_nm}" --defined-only "${bin_path}" > "${bin_symbols_file}"
+    if ! grep -Eq "[[:space:]][Tt][[:space:]]+_?tinyasr_version$" "${bin_symbols_file}"; then
+      echo "Missing statically linked _tinyasr_version in ${bin_path} (checked via Rust llvm-nm)." >&2
+      exit 1
+    fi
     echo "Verified _tinyasr_version statically linked into ${bin_path} via Rust llvm-nm."
     return 0
   fi
 
-  if nm -gU "${bin_path}" 2>/dev/null | grep -Eq "[[:space:]][Tt][[:space:]]+_?tinyasr_version$"; then
-    echo "Verified _tinyasr_version statically linked into ${bin_path} via nm."
-    return 0
+  local nm_file
+  nm_file="$(mktemp "${VERIFY_TMP_DIR}/bin-nm.XXXXXX")"
+  if nm -gU "${bin_path}" > "${nm_file}" 2>/dev/null; then
+    if grep -Eq "[[:space:]][Tt][[:space:]]+_?tinyasr_version$" "${nm_file}"; then
+      echo "Verified _tinyasr_version statically linked into ${bin_path} via nm."
+      return 0
+    fi
   fi
 
-  if strings - "${bin_path}" | grep -Eq "^_?tinyasr_version$"; then
+  local bin_strings_file
+  bin_strings_file="$(mktemp "${VERIFY_TMP_DIR}/bin-strings.XXXXXX")"
+  strings - "${bin_path}" > "${bin_strings_file}"
+  if grep -Eq "^_?tinyasr_version$" "${bin_strings_file}"; then
     echo "Verified _tinyasr_version statically linked into ${bin_path} via strings."
     return 0
   fi
@@ -155,9 +205,13 @@ verify_xcframework() {
   test -d "${xcf}"
   test -f "${xcf}/Info.plist"
   plutil -lint "${xcf}/Info.plist" >/dev/null
+  ensure_verify_tmp_dir
 
+  local plist_file
+  plist_file="$(mktemp "${VERIFY_TMP_DIR}/plist.XXXXXX")"
+  /usr/libexec/PlistBuddy -c 'Print :AvailableLibraries' "${xcf}/Info.plist" > "${plist_file}"
   local slice_count
-  slice_count="$(/usr/libexec/PlistBuddy -c 'Print :AvailableLibraries' "${xcf}/Info.plist" | grep -c 'Dict {' || true)"
+  slice_count="$(grep -c 'Dict {' "${plist_file}" || true)"
   if [ "${slice_count}" -ne 1 ]; then
     echo "Expected exactly 1 XCFramework slice (macos-arm64), found ${slice_count}." >&2
     exit 1
@@ -215,7 +269,7 @@ fi
 RUSTC_VERSION="$(rustc --version)"
 echo "Using ${RUSTC_VERSION}"
 if [ "${TINYASR_ALLOW_UNPINNED_RUST:-0}" != "1" ]; then
-  if ! printf '%s\n' "${RUSTC_VERSION}" | grep -Fq "rustc ${TINYASR_RUST_TOOLCHAIN} "; then
+  if [[ "${RUSTC_VERSION}" != *"rustc ${TINYASR_RUST_TOOLCHAIN} "* ]]; then
     echo "Expected pinned Rust toolchain ${TINYASR_RUST_TOOLCHAIN}, got: ${RUSTC_VERSION}" >&2
     exit 1
   fi
