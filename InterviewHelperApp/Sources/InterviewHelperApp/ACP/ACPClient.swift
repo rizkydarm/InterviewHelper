@@ -26,10 +26,12 @@ struct ACPClientConfiguration: Sendable, Equatable {
 }
 
 actor ACPClient: ACPTransport {
-    /// Atomic write fence checked at the final dispatch point right before writing to child stdin.
+    /// Atomic write fence covering the full dispatch interval from final guard evaluation
+    /// through final stdin write completion.
     private final class WriteGate: @unchecked Sendable {
         private enum State {
             case open
+            case writing(priorEpoch: UInt64)
             case dispatched(epoch: UInt64)
             case invalidated(expired: Bool)
         }
@@ -47,7 +49,7 @@ actor ACPClient: ACPTransport {
             self.canDispatch = canDispatch
         }
 
-        /// Marks this write invalidated if it has not yet been dispatched.
+        /// Marks this write invalidated if it has not yet entered the stdin write path.
         /// Returns `true` iff the write was prevented before dispatch.
         func invalidateIfUnsent() -> Bool {
             lock.lock()
@@ -56,32 +58,57 @@ actor ACPClient: ACPTransport {
             case .open:
                 state = .invalidated(expired: false)
                 return true
-            case .dispatched:
+            case .writing, .dispatched:
                 return false
             case .invalidated:
                 return true
             }
         }
 
-        /// Atomically acquires dispatch ownership immediately before writing to stdin.
-        /// Checks both prior invalidation and the coordinator-supplied expiry guard.
-        func tryAcquireForDispatch() -> Bool {
+        /// Evaluates the final dispatch guard and claims write ownership without yet advancing
+        /// the dispatch epoch. Until `markWriteCommitted()` runs after the final stdin write,
+        /// stdout remains stamped at `priorEpoch` and is treated as pre-dispatch/ambiguous.
+        func tryBeginDispatch() -> Bool {
+            lock.lock()
+            guard case .open = state else {
+                lock.unlock()
+                return false
+            }
+            lock.unlock()
+
+            guard canDispatch() else {
+                lock.lock()
+                if case .open = state {
+                    state = .invalidated(expired: true)
+                }
+                lock.unlock()
+                return false
+            }
+
             lock.lock()
             defer { lock.unlock() }
             guard case .open = state else {
                 return false
             }
-            guard canDispatch() else {
-                state = .invalidated(expired: true)
-                return false
-            }
-            let epoch = dispatchClock?.advance() ?? 0
-            state = .dispatched(epoch: epoch)
+            let priorEpoch = dispatchClock?.currentEpoch() ?? 0
+            state = .writing(priorEpoch: priorEpoch)
             return true
         }
 
-        /// Atomically checks whether a decoded frame began before this prompt was dispatched.
-        /// If the prompt has not yet dispatched, fences the write so it never reaches child stdin.
+        /// Advances the dispatch epoch once the final byte of the frame has entered child stdin.
+        func markWriteCommitted() {
+            lock.lock()
+            defer { lock.unlock() }
+            guard case .writing(let priorEpoch) = state else {
+                return
+            }
+            let epoch = dispatchClock?.advance() ?? (priorEpoch &+ 1)
+            state = .dispatched(epoch: epoch)
+        }
+
+        /// Atomically checks whether a decoded frame began before this prompt's stdin write
+        /// completed. If the prompt has not yet entered the write path, fences the write so
+        /// it never reaches child stdin.
         func isFrameBeforeDispatch(frameStartEpoch: UInt64) -> Bool {
             lock.lock()
             defer { lock.unlock() }
@@ -89,6 +116,8 @@ actor ACPClient: ACPTransport {
             case .open:
                 state = .invalidated(expired: false)
                 return true
+            case .writing(let priorEpoch):
+                return frameStartEpoch <= priorEpoch
             case .dispatched(let dispatchEpoch):
                 return frameStartEpoch < dispatchEpoch
             case .invalidated:
@@ -99,10 +128,12 @@ actor ACPClient: ACPTransport {
         var wasDispatched: Bool {
             lock.lock()
             defer { lock.unlock() }
-            if case .dispatched = state {
+            switch state {
+            case .writing, .dispatched:
                 return true
+            case .open, .invalidated:
+                return false
             }
-            return false
         }
 
         var wasExpired: Bool {
@@ -465,9 +496,15 @@ actor ACPClient: ACPTransport {
 
         Task {
             do {
-                try await child.write(payload, shouldSend: {
-                    writeGate.tryAcquireForDispatch()
-                })
+                try await child.write(
+                    payload,
+                    shouldSend: {
+                        writeGate.tryBeginDispatch()
+                    },
+                    onCommit: {
+                        writeGate.markWriteCommitted()
+                    }
+                )
             } catch is CancellationError {
                 // Prompt write was fenced before reaching child stdin (cancellation or coordinator expiry).
                 await self.handleTurnWriteFenced(token: token)
@@ -869,9 +906,15 @@ actor ACPClient: ACPTransport {
         Task {
             do {
                 let cancelData = try ACPFrameEncoder.encodeSessionCancel(sessionID: sessionID)
-                try await child.write(cancelData, shouldSend: {
-                    cancelWriteGate.tryAcquireForDispatch()
-                })
+                try await child.write(
+                    cancelData,
+                    shouldSend: {
+                        cancelWriteGate.tryBeginDispatch()
+                    },
+                    onCommit: {
+                        cancelWriteGate.markWriteCommitted()
+                    }
+                )
                 await self.handleCancelWriteSettled(token: token)
             } catch is CancellationError {
                 await self.handleCancelWriteSettled(token: token)

@@ -2990,4 +2990,550 @@ final class ACPClientTests: XCTestCase {
         XCTAssertEqual(factory2.spawnCount, 1)
         await client2.stop(generation: 2)
     }
+
+    func testM2FinalDispatchGuardAndPreStdinWriteAmbiguousOutputRetiresAndRecovers() async throws {
+        let (_, request) = sampleNotesAndRequest()
+
+        final class GuardRaceLiveFactory: ACPChildFactory, @unchecked Sendable {
+            private let lock = NSLock()
+            private let script0Path: String
+            private let script1Path: String
+            private let child0BeforeCapture: (@Sendable () -> Void)?
+            private let child0BeforeStdinWrite: (@Sendable () -> Void)?
+            private var spawns = 0
+            private var firstClock: ACPDispatchClock?
+
+            init(
+                script0Path: String,
+                script1Path: String,
+                child0BeforeCapture: (@Sendable () -> Void)? = nil,
+                child0BeforeStdinWrite: (@Sendable () -> Void)? = nil
+            ) {
+                self.script0Path = script0Path
+                self.script1Path = script1Path
+                self.child0BeforeCapture = child0BeforeCapture
+                self.child0BeforeStdinWrite = child0BeforeStdinWrite
+            }
+
+            var spawnCount: Int { lock.withLock { spawns } }
+            var child0Clock: ACPDispatchClock? { lock.withLock { firstClock } }
+
+            func resolveExecutable(preferredPath: String?) -> String? {
+                preferredPath ?? script0Path
+            }
+
+            func spawn(executablePath: String) throws -> ACPChildSpawnResult {
+                let index = lock.withLock { () -> Int in
+                    let current = spawns
+                    spawns += 1
+                    return current
+                }
+                let path = index == 0 ? script0Path : script1Path
+                let factory = LiveACPChildFactory(
+                    beforeStdoutCapture: index == 0 ? child0BeforeCapture : nil,
+                    beforeStdinWrite: index == 0 ? child0BeforeStdinWrite : nil
+                )
+                let result = try factory.spawn(executablePath: path)
+                if index == 0 {
+                    lock.withLock {
+                        firstClock = result.child.dispatchClock
+                    }
+                }
+                return result
+            }
+        }
+
+        func makeUntaggedChild0Script(sessionID: String, triggerPath: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+            while [ ! -f "\(triggerPath)" ]; do
+                sleep 0.01
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n'
+
+            IFS= read -r p2
+            pid2=$(extract_id "$p2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+            exec sleep 60
+            """
+        }
+
+        func makeRecoveryChild1Script(sessionID: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.96}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+            exec sleep 60
+            """
+        }
+
+        func makeTaggedChild0Script(sessionID: String, triggerPath: String) -> String {
+            """
+            #!/bin/sh
+            extract_id() {
+                printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+            }
+            IFS= read -r line1
+            id1=$(extract_id "$line1")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+            IFS= read -r line2
+            id2=$(extract_id "$line2")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"\(sessionID)"}}\\n' "$id2"
+            IFS= read -r line3
+            id3=$(extract_id "$line3")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+            IFS= read -r p1
+            pid1=$(extract_id "$p1")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+            while [ ! -f "\(triggerPath)" ]; do
+                sleep 0.01
+            done
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","rpcId":%s,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n' "$pid1"
+
+            IFS= read -r p2
+            pid2=$(extract_id "$p2")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"\(sessionID)","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.97}"}}}}\\n'
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+            exec sleep 60
+            """
+        }
+
+        let script1URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r6-child1-\(UUID().uuidString).sh")
+        try makeRecoveryChild1Script(sessionID: "sess-live-r6-1").write(to: script1URL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1URL.path)
+        defer { try? FileManager.default.removeItem(at: script1URL) }
+
+        // 1A. Round-6 closure test (delayed capture):
+        //     Final dispatch guard (`canDispatch()` on stdinQueue) triggers A's late untagged write
+        //     and waits for confirmed pipe readability (with readabilityHandler blocked before capture)
+        //     before returning `true`. Post-guard pre-write drain must capture A under prior epoch 1
+        //     before writing B and advancing to epoch 2 -> B rejects with protocolFailure and recovers.
+        do {
+            let triggerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1a-trigger-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1a-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: triggerURL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makeUntaggedChild0Script(sessionID: "sess-live-r6-1a", triggerPath: triggerURL.path)
+                .write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let releaseCaptureSem = DispatchSemaphore(value: 0)
+            defer { releaseCaptureSem.signal() }
+
+            let factory = GuardRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldBlock = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldBlock {
+                        readabilitySem.signal()
+                        _ = releaseCaptureSem.wait(timeout: .now() + .seconds(5))
+                    }
+                }
+            )
+
+            let postEncodeGuardCalls = LockedBox<Int?>(nil)
+            let finalGuardConfirmedReadability = LockedBox(false)
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000]),
+                encodePrompt: { id, sessionID, text in
+                    let data = try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
+                    postEncodeGuardCalls.withLock { count in
+                        if count != nil { count = 0 }
+                    }
+                    return data
+                }
+            )
+
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            var iter = stream.makeAsyncIterator()
+            while let st = await iter.next() {
+                if st == .ready { break }
+            }
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+            XCTAssertEqual(clock0.currentEpoch(), 1)
+
+            postEncodeGuardCalls.withLock { $0 = -1 }
+            let turnBTask = Task {
+                try await client.match(request, canDispatch: {
+                    let isFinalGuard = postEncodeGuardCalls.withLock { count -> Bool in
+                        guard let current = count, current >= 0 else { return false }
+                        count = current + 1
+                        return current == 1
+                    }
+                    if isFinalGuard {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: triggerURL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        finalGuardConfirmedReadability.withLock { $0 = confirmed }
+                    }
+                    return true
+                })
+            }
+
+            let bCommitted = await Self.waitUntilCondition(timeout: .seconds(3)) {
+                clock0.currentEpoch() >= 2
+            }
+            XCTAssertTrue(bCommitted, "Turn B write must complete while readabilityHandler is held")
+            releaseCaptureSem.signal()
+
+            do {
+                let selection = try await turnBTask.value
+                XCTFail("Turn B must never publish A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+            XCTAssertTrue(finalGuardConfirmedReadability.withLock { $0 }, "Final dispatch guard must confirm readability before returning true")
+
+            var recoveredReady = false
+            while let st = await iter.next() {
+                if st == .ready {
+                    recoveredReady = true
+                    break
+                }
+            }
+            XCTAssertTrue(recoveredReady)
+            XCTAssertEqual(factory.spawnCount, 2)
+
+            let turnC = try await client.match(request)
+            XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+            await client.stop(generation: 2)
+        }
+
+        // 1B. Round-6 closure test (unpaused live readabilityHandler):
+        //     Final dispatch guard triggers A's late untagged write and waits for confirmed
+        //     readability without blocking readabilityHandler, then returns `true`.
+        do {
+            let triggerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1b-trigger-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1b-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: triggerURL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makeUntaggedChild0Script(sessionID: "sess-live-r6-1b", triggerPath: triggerURL.path)
+                .write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+
+            let factory = GuardRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldSignal = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldSignal {
+                        readabilitySem.signal()
+                    }
+                }
+            )
+
+            let postEncodeGuardCalls = LockedBox<Int?>(nil)
+            let finalGuardConfirmedReadability = LockedBox(false)
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000]),
+                encodePrompt: { id, sessionID, text in
+                    let data = try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
+                    postEncodeGuardCalls.withLock { count in
+                        if count != nil { count = 0 }
+                    }
+                    return data
+                }
+            )
+
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            var iter = stream.makeAsyncIterator()
+            while let st = await iter.next() {
+                if st == .ready { break }
+            }
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+
+            postEncodeGuardCalls.withLock { $0 = -1 }
+            do {
+                let selection = try await client.match(request, canDispatch: {
+                    let isFinalGuard = postEncodeGuardCalls.withLock { count -> Bool in
+                        guard let current = count, current >= 0 else { return false }
+                        count = current + 1
+                        return current == 1
+                    }
+                    if isFinalGuard {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: triggerURL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        finalGuardConfirmedReadability.withLock { $0 = confirmed }
+                    }
+                    return true
+                })
+                XCTFail("Turn B must never publish A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+            XCTAssertTrue(finalGuardConfirmedReadability.withLock { $0 })
+
+            var recoveredReady = false
+            while let st = await iter.next() {
+                if st == .ready {
+                    recoveredReady = true
+                    break
+                }
+            }
+            XCTAssertTrue(recoveredReady)
+            XCTAssertEqual(factory.spawnCount, 2)
+
+            let turnC = try await client.match(request)
+            XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+            await client.stop(generation: 2)
+        }
+
+        // 1C. Post-guard / pre-stdin-write interval test:
+        //     `canDispatch()` returns `true` while pipe is empty, then A's late untagged selection
+        //     becomes readable AFTER `canDispatch()` returned and BEFORE `write(stdinFD)` runs.
+        //     `writeAllInterruptibleOrdered` keeps the epoch at 1 until the final stdin write and
+        //     drains A under epoch 1 -> B rejects with protocolFailure and recovers on child 1.
+        do {
+            let triggerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1c-trigger-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1c-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: triggerURL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makeUntaggedChild0Script(sessionID: "sess-live-r6-1c", triggerPath: triggerURL.path)
+                .write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armBeforeStdinWrite = LockedBox(false)
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let releaseCaptureSem = DispatchSemaphore(value: 0)
+            let preWriteConfirmed = LockedBox(false)
+            defer { releaseCaptureSem.signal() }
+
+            let factory = GuardRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldBlock = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldBlock {
+                        readabilitySem.signal()
+                        _ = releaseCaptureSem.wait(timeout: .now() + .seconds(5))
+                    }
+                },
+                child0BeforeStdinWrite: {
+                    let shouldTrigger = armBeforeStdinWrite.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldTrigger {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: triggerURL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        preWriteConfirmed.withLock { $0 = confirmed }
+                    }
+                }
+            )
+
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000])
+            )
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            var iter = stream.makeAsyncIterator()
+            while let st = await iter.next() {
+                if st == .ready { break }
+            }
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+            XCTAssertEqual(clock0.currentEpoch(), 1)
+
+            armBeforeStdinWrite.withLock { $0 = true }
+            let turnBTask = Task { try await client.match(request) }
+            let bCommitted = await Self.waitUntilCondition(timeout: .seconds(3)) {
+                clock0.currentEpoch() >= 2
+            }
+            XCTAssertTrue(bCommitted)
+            releaseCaptureSem.signal()
+
+            do {
+                let selection = try await turnBTask.value
+                XCTFail("Turn B must never publish A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+            } catch let error as MatchTransportError {
+                XCTAssertEqual(error, .protocolFailure)
+            }
+            XCTAssertTrue(preWriteConfirmed.withLock { $0 })
+
+            var recoveredReady = false
+            while let st = await iter.next() {
+                if st == .ready {
+                    recoveredReady = true
+                    break
+                }
+            }
+            XCTAssertTrue(recoveredReady)
+            XCTAssertEqual(factory.spawnCount, 2)
+
+            let turnC = try await client.match(request)
+            XCTAssertEqual(turnC.matchedID.rawValue, "n003")
+            await client.stop(generation: 2)
+        }
+
+        // 1D. Positive control:
+        //     Final dispatch guard triggers A's late chunk EXPLICITLY TAGGED with A's rpcId and
+        //     waits for confirmed readability (with delayed capture) before returning `true`.
+        //     Pre-write drain tags it with epoch 1, ACPClient ignores the tagged old chunk, and
+        //     Turn B succeeds with n003 on the SAME child.
+        do {
+            let triggerURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1d-trigger-\(UUID().uuidString)")
+            let script0URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("inh-m2-r6-1d-child0-\(UUID().uuidString).sh")
+            defer {
+                try? FileManager.default.removeItem(at: triggerURL)
+                try? FileManager.default.removeItem(at: script0URL)
+            }
+            try makeTaggedChild0Script(sessionID: "sess-live-r6-1d", triggerPath: triggerURL.path)
+                .write(to: script0URL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+
+            let armCapture = LockedBox(false)
+            let readabilitySem = DispatchSemaphore(value: 0)
+            let releaseCaptureSem = DispatchSemaphore(value: 0)
+            defer { releaseCaptureSem.signal() }
+
+            let factory = GuardRaceLiveFactory(
+                script0Path: script0URL.path,
+                script1Path: script1URL.path,
+                child0BeforeCapture: {
+                    let shouldBlock = armCapture.withLock { flag -> Bool in
+                        guard flag else { return false }
+                        flag = false
+                        return true
+                    }
+                    if shouldBlock {
+                        readabilitySem.signal()
+                        _ = releaseCaptureSem.wait(timeout: .now() + .seconds(5))
+                    }
+                }
+            )
+
+            let postEncodeGuardCalls = LockedBox<Int?>(nil)
+            let finalGuardConfirmedReadability = LockedBox(false)
+            let client = ACPClient(
+                childFactory: factory,
+                configuration: fastTestConfig(handshakeNS: 2_000_000_000),
+                encodePrompt: { id, sessionID, text in
+                    let data = try ACPFrameEncoder.encodeSessionPrompt(id: id, sessionID: sessionID, text: text)
+                    postEncodeGuardCalls.withLock { count in
+                        if count != nil { count = 0 }
+                    }
+                    return data
+                }
+            )
+
+            let stream = await client.start(generation: 1, cliPath: script0URL.path)
+            _ = await waitForStatus(.ready, in: stream)
+
+            let turnA = try await client.match(request)
+            XCTAssertEqual(turnA.matchedID.rawValue, "n001")
+            let clock0 = try XCTUnwrap(factory.child0Clock)
+
+            postEncodeGuardCalls.withLock { $0 = -1 }
+            let turnBTask = Task {
+                try await client.match(request, canDispatch: {
+                    let isFinalGuard = postEncodeGuardCalls.withLock { count -> Bool in
+                        guard let current = count, current >= 0 else { return false }
+                        count = current + 1
+                        return current == 1
+                    }
+                    if isFinalGuard {
+                        armCapture.withLock { $0 = true }
+                        try? Data("go".utf8).write(to: triggerURL)
+                        let confirmed = readabilitySem.wait(timeout: .now() + .seconds(2)) == .success
+                        finalGuardConfirmedReadability.withLock { $0 = confirmed }
+                    }
+                    return true
+                })
+            }
+
+            let bCommitted = await Self.waitUntilCondition(timeout: .seconds(3)) {
+                clock0.currentEpoch() >= 2
+            }
+            XCTAssertTrue(bCommitted)
+            releaseCaptureSem.signal()
+
+            let turnB = try await turnBTask.value
+            XCTAssertEqual(turnB.matchedID.rawValue, "n003")
+            XCTAssertTrue(finalGuardConfirmedReadability.withLock { $0 })
+            XCTAssertEqual(factory.spawnCount, 1)
+            await client.stop(generation: 2)
+        }
+    }
 }
