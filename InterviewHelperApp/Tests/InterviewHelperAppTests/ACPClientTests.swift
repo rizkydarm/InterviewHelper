@@ -2682,4 +2682,312 @@ final class ACPClientTests: XCTestCase {
         XCTAssertEqual(liveTurnC.matchedID.rawValue, "n003")
         await liveClient.stop(generation: 2)
     }
+
+    func testM2ReadableStdoutBeforeBWithDelayedCaptureNeverReturnsATurnID() async throws {
+        let (_, request) = sampleNotesAndRequest()
+
+        // 1. Exact round-5 counterexample on a real LiveACPChild pipe:
+        //    Turn A completes on real child 0; child 0 writes A's late untagged selection (n001)
+        //    to its stdout pipe; readabilityHandler fires (confirming pipe readability BEFORE B)
+        //    and blocks in beforeStdoutCapture BEFORE capture/epoch-sampling; Turn B dispatches
+        //    on the independent stdinQueue (child 0 replies with empty-text end_turn only);
+        //    then delayed capture is released.
+        //    Serialized nonblocking pre-dispatch drain must capture A's readable bytes under
+        //    prior epoch 1 before advancing to epoch 2, retiring child 0 with protocolFailure
+        //    so B NEVER returns A's ID (n001).
+        let triggerURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r5-trigger-\(UUID().uuidString)")
+        let script0URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r5-child0-\(UUID().uuidString).sh")
+        let script1URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r5-child1-\(UUID().uuidString).sh")
+        defer {
+            try? FileManager.default.removeItem(at: triggerURL)
+            try? FileManager.default.removeItem(at: script0URL)
+            try? FileManager.default.removeItem(at: script1URL)
+        }
+
+        let script0 = """
+        #!/bin/sh
+        extract_id() {
+            printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+        }
+        IFS= read -r line1
+        id1=$(extract_id "$line1")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+        IFS= read -r line2
+        id2=$(extract_id "$line2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-live-r5-0"}}\\n' "$id2"
+        IFS= read -r line3
+        id3=$(extract_id "$line3")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+        IFS= read -r p1
+        pid1=$(extract_id "$p1")
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r5-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+        while [ ! -f "\(triggerURL.path)" ]; do
+            sleep 0.01
+        done
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r5-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n'
+
+        IFS= read -r p2
+        pid2=$(extract_id "$p2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+        exec sleep 60
+        """
+
+        let script1 = """
+        #!/bin/sh
+        extract_id() {
+            printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+        }
+        IFS= read -r line1
+        id1=$(extract_id "$line1")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+        IFS= read -r line2
+        id2=$(extract_id "$line2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-live-r5-1"}}\\n' "$id2"
+        IFS= read -r line3
+        id3=$(extract_id "$line3")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+        IFS= read -r p1
+        pid1=$(extract_id "$p1")
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r5-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.96}"}}}}\\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+        exec sleep 60
+        """
+
+        try script0.write(to: script0URL, atomically: true, encoding: .utf8)
+        try script1.write(to: script1URL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script0URL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script1URL.path)
+
+        final class DelayedCaptureLiveFactory: ACPChildFactory, @unchecked Sendable {
+            private let lock = NSLock()
+            private let script0Path: String
+            private let script1Path: String
+            private let child0BeforeCapture: @Sendable () -> Void
+            private var spawns = 0
+            private var firstClock: ACPDispatchClock?
+
+            init(
+                script0Path: String,
+                script1Path: String,
+                child0BeforeCapture: @escaping @Sendable () -> Void
+            ) {
+                self.script0Path = script0Path
+                self.script1Path = script1Path
+                self.child0BeforeCapture = child0BeforeCapture
+            }
+
+            var spawnCount: Int { lock.withLock { spawns } }
+            var child0Clock: ACPDispatchClock? { lock.withLock { firstClock } }
+
+            func resolveExecutable(preferredPath: String?) -> String? {
+                preferredPath ?? script0Path
+            }
+
+            func spawn(executablePath: String) throws -> ACPChildSpawnResult {
+                let index = lock.withLock { () -> Int in
+                    let current = spawns
+                    spawns += 1
+                    return current
+                }
+                let path = index == 0 ? script0Path : script1Path
+                let factory = LiveACPChildFactory(
+                    beforeStdoutCapture: index == 0 ? child0BeforeCapture : nil
+                )
+                let result = try factory.spawn(executablePath: path)
+                if index == 0 {
+                    lock.withLock {
+                        firstClock = result.child.dispatchClock
+                    }
+                }
+                return result
+            }
+        }
+
+        let delayNextCapture = LockedBox(false)
+        let readabilityConfirmed = LockedBox(false)
+        let captureReleased = LockedBox(false)
+        let releaseCaptureSemaphore = DispatchSemaphore(value: 0)
+        defer { releaseCaptureSemaphore.signal() }
+
+        let factory1 = DelayedCaptureLiveFactory(
+            script0Path: script0URL.path,
+            script1Path: script1URL.path,
+            child0BeforeCapture: {
+                let shouldDelay = delayNextCapture.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldDelay {
+                    readabilityConfirmed.withLock { $0 = true }
+                    _ = releaseCaptureSemaphore.wait(timeout: .now() + .seconds(5))
+                    captureReleased.withLock { $0 = true }
+                }
+            }
+        )
+
+        let client1 = ACPClient(
+            childFactory: factory1,
+            configuration: fastTestConfig(handshakeNS: 2_000_000_000, backoffNS: [20_000_000])
+        )
+        let stream1 = await client1.start(generation: 1, cliPath: script0URL.path)
+        var iter1 = stream1.makeAsyncIterator()
+        while let st = await iter1.next() {
+            if st == .ready { break }
+        }
+
+        let turnA1 = try await client1.match(request)
+        XCTAssertEqual(turnA1.matchedID.rawValue, "n001")
+        XCTAssertEqual(factory1.spawnCount, 1)
+        let clock0 = try XCTUnwrap(factory1.child0Clock)
+        XCTAssertEqual(clock0.currentEpoch(), 1)
+
+        // Arm delayed capture BEFORE triggering child 0's late untagged selection.
+        delayNextCapture.withLock { $0 = true }
+        try Data("go".utf8).write(to: triggerURL)
+
+        let readableBeforeB = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            readabilityConfirmed.withLock { $0 }
+        }
+        XCTAssertTrue(readableBeforeB, "Child 0 stdout readability must be confirmed before Turn B starts")
+        XCTAssertFalse(captureReleased.withLock { $0 }, "Capture must still be delayed until after B dispatch attempt")
+
+        // Dispatch Turn B while readabilityHandler is still blocked before capture.
+        let turnBTask1 = Task { try await client1.match(request) }
+        let bDispatched1 = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            clock0.currentEpoch() >= 2
+        }
+        XCTAssertTrue(bDispatched1, "Turn B dispatch attempt must run while capture is delayed")
+
+        // Release delayed capture AFTER the dispatch attempt.
+        releaseCaptureSemaphore.signal()
+
+        do {
+            let selection = try await turnBTask1.value
+            XCTFail("Turn B must never return A's ID (\(selection.matchedID.rawValue)); expected protocolFailure")
+        } catch let error as MatchTransportError {
+            XCTAssertEqual(error, .protocolFailure)
+        }
+
+        var recoveredReady1 = false
+        while let st = await iter1.next() {
+            if st == .ready {
+                recoveredReady1 = true
+                break
+            }
+        }
+        XCTAssertTrue(recoveredReady1)
+        XCTAssertEqual(factory1.spawnCount, 2)
+
+        let turnC1 = try await client1.match(request)
+        XCTAssertEqual(turnC1.matchedID.rawValue, "n003")
+        await client1.stop(generation: 2)
+
+        // 2. Positive control on a real LiveACPChild pipe:
+        //    Same readability-confirmed-before-B + delayed-capture interleaving, but A's late chunk
+        //    is explicitly tagged with A's rpcId. Nonblocking pre-dispatch drain tags it with epoch 1,
+        //    ACPClient ignores the tagged old chunk, and Turn B succeeds with n003 on the SAME child.
+        let trigger2URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r5-trigger2-\(UUID().uuidString)")
+        let taggedScriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inh-m2-r5-tagged-\(UUID().uuidString).sh")
+        defer {
+            try? FileManager.default.removeItem(at: trigger2URL)
+            try? FileManager.default.removeItem(at: taggedScriptURL)
+        }
+
+        let taggedScript = """
+        #!/bin/sh
+        extract_id() {
+            printf '%s' "$1" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p'
+        }
+        IFS= read -r line1
+        id1=$(extract_id "$line1")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\\n' "$id1"
+        IFS= read -r line2
+        id2=$(extract_id "$line2")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-live-r5-tag"}}\\n' "$id2"
+        IFS= read -r line3
+        id3=$(extract_id "$line3")
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"modelId":"gemini-helium-medium"}}\\n' "$id3"
+
+        IFS= read -r p1
+        pid1=$(extract_id "$p1")
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r5-tag","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.92}"}}}}\\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid1"
+
+        while [ ! -f "\(trigger2URL.path)" ]; do
+            sleep 0.01
+        done
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r5-tag","rpcId":%s,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n001\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.99}"}}}}\\n' "$pid1"
+
+        IFS= read -r p2
+        pid2=$(extract_id "$p2")
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-live-r5-tag","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\\\"matched_id\\\\":\\\\"n003\\\\",\\\\"alternatives\\\\":[],\\\\"confidence\\\\":0.97}"}}}}\\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$pid2"
+        exec sleep 60
+        """
+        try taggedScript.write(to: taggedScriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: taggedScriptURL.path)
+
+        let delayNextCapture2 = LockedBox(false)
+        let readabilityConfirmed2 = LockedBox(false)
+        let releaseCaptureSemaphore2 = DispatchSemaphore(value: 0)
+        defer { releaseCaptureSemaphore2.signal() }
+
+        let factory2 = DelayedCaptureLiveFactory(
+            script0Path: taggedScriptURL.path,
+            script1Path: script1URL.path,
+            child0BeforeCapture: {
+                let shouldDelay = delayNextCapture2.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldDelay {
+                    readabilityConfirmed2.withLock { $0 = true }
+                    _ = releaseCaptureSemaphore2.wait(timeout: .now() + .seconds(5))
+                }
+            }
+        )
+
+        let client2 = ACPClient(
+            childFactory: factory2,
+            configuration: fastTestConfig(handshakeNS: 2_000_000_000)
+        )
+        let stream2 = await client2.start(generation: 1, cliPath: taggedScriptURL.path)
+        _ = await waitForStatus(.ready, in: stream2)
+
+        let turnA2 = try await client2.match(request)
+        XCTAssertEqual(turnA2.matchedID.rawValue, "n001")
+        let clock2 = try XCTUnwrap(factory2.child0Clock)
+
+        delayNextCapture2.withLock { $0 = true }
+        try Data("go".utf8).write(to: trigger2URL)
+
+        let readable2 = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            readabilityConfirmed2.withLock { $0 }
+        }
+        XCTAssertTrue(readable2)
+
+        let turnBTask2 = Task { try await client2.match(request) }
+        let bDispatched2 = await Self.waitUntilCondition(timeout: .seconds(2)) {
+            clock2.currentEpoch() >= 2
+        }
+        XCTAssertTrue(bDispatched2)
+
+        releaseCaptureSemaphore2.signal()
+
+        let turnB2 = try await turnBTask2.value
+        XCTAssertEqual(turnB2.matchedID.rawValue, "n003")
+        XCTAssertEqual(factory2.spawnCount, 1)
+        await client2.stop(generation: 2)
+    }
 }
