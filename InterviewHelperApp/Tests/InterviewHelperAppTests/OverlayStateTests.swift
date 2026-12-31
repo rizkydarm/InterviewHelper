@@ -412,7 +412,22 @@ final class OverlayStateTests: XCTestCase {
             )
         )
 
-        // Automatic outcome arrives mid-composition: held behind search.
+        // Automatic outcome B arrives while search is open: held behind search.
+        coordinator.render(
+            OverlayState(
+                content: midContent,
+                search: SearchState(version: 1, query: "", results: []),
+                isRunning: true,
+                isTranscriptVisible: true,
+                textSize: .small,
+                audioStatus: AudioStatus.listening.userFacingSummary,
+                acpStatus: nil,
+                importMessages: []
+            )
+        )
+        XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n001"))
+
+        // Edit the query while search stays open: A must survive (B must not leak from previousState).
         coordinator.render(
             OverlayState(
                 content: midContent,
@@ -427,7 +442,12 @@ final class OverlayStateTests: XCTestCase {
         )
         XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n001"))
 
-        // Dismiss without choosing: newest outcome is revealed.
+        // Hide and show the overlay while search remains open: A must still survive.
+        coordinator.hideOverlay()
+        coordinator.showOverlay()
+        XCTAssertEqual(coordinator.displayedContent.display?.id, NoteID(rawValue: "n001"))
+
+        // Dismiss without choosing: newest outcome B is revealed.
         coordinator.render(
             OverlayState(
                 content: midContent,
