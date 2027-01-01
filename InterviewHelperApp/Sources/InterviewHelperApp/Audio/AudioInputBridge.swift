@@ -4,7 +4,6 @@ import Foundation
 import NoteCore
 import os
 import ScreenCaptureKit
-import Speech
 
 enum AudioBridgeEvent: Sendable, Equatable {
     case activity(range: Range<Duration>, isSpeechActive: Bool, observedAt: ContinuousClock.Instant)
@@ -12,7 +11,7 @@ enum AudioBridgeEvent: Sendable, Equatable {
 }
 
 struct AudioInputBridgeConfiguration: Sendable, Equatable {
-    /// Maximum AnalyzerInput buffers queued before signaling `.discontinuity` overflow.
+    /// Maximum PCM chunks queued before signaling `.discontinuity` overflow.
     let maxBufferedInputs: Int
     /// Maximum forward PTS gap tolerated before signaling `.discontinuity`.
     let maxForwardGapSeconds: Double
@@ -34,28 +33,224 @@ struct AudioInputBridgeConfiguration: Sendable, Equatable {
     }
 }
 
+// MARK: - AVAudioFormat / AVAudioPCMBuffer <-> STTPCMFormat / STTPCMChunk Conversion
+
+extension AVAudioFormat {
+    convenience init?(sttPCMFormat: STTPCMFormat) {
+        guard sttPCMFormat.isValid,
+              sttPCMFormat.channelCount <= Int(UInt32.max)
+        else {
+            return nil
+        }
+
+        let commonFormat: AVAudioCommonFormat
+        switch sttPCMFormat.sampleFormat {
+        case .float32:
+            commonFormat = .pcmFormatFloat32
+        case .int16:
+            commonFormat = .pcmFormatInt16
+        case .int32:
+            commonFormat = .pcmFormatInt32
+        }
+
+        self.init(
+            commonFormat: commonFormat,
+            sampleRate: sttPCMFormat.sampleRate,
+            channels: AVAudioChannelCount(sttPCMFormat.channelCount),
+            interleaved: sttPCMFormat.isInterleaved
+        )
+    }
+
+    var sttPCMFormat: STTPCMFormat? {
+        guard sampleRate.isFinite, sampleRate > 0, channelCount > 0 else {
+            return nil
+        }
+
+        let sampleFormat: STTSampleFormat
+        switch commonFormat {
+        case .pcmFormatFloat32:
+            sampleFormat = .float32
+        case .pcmFormatInt16:
+            sampleFormat = .int16
+        case .pcmFormatInt32:
+            sampleFormat = .int32
+        default:
+            return nil
+        }
+
+        return STTPCMFormat(
+            sampleRate: sampleRate,
+            channelCount: Int(channelCount),
+            sampleFormat: sampleFormat,
+            isInterleaved: isInterleaved
+        )
+    }
+}
+
+extension AVAudioPCMBuffer {
+    /// Copies PCM sample bytes into an owned, `Sendable` `STTPCMChunk`.
+    func makeOwnedSTTPCMChunk(
+        generation: UInt64,
+        format targetFormat: STTPCMFormat,
+        streamTime: Duration,
+        duration: Duration,
+        monotonicAnchor: ContinuousClock.Instant
+    ) -> STTPCMChunk? {
+        let frames = Int(frameLength)
+        guard frames >= 0,
+              targetFormat.isValid,
+              format.sttPCMFormat == targetFormat
+        else {
+            return nil
+        }
+
+        let expectedTotalBytes = frames * targetFormat.bytesPerFrame
+        guard frames > 0 else {
+            return STTPCMChunk(
+                generation: generation,
+                format: targetFormat,
+                frameCount: 0,
+                streamTime: streamTime,
+                duration: duration,
+                monotonicAnchor: monotonicAnchor,
+                data: Data()
+            )
+        }
+
+        let bufferList = UnsafeMutableAudioBufferListPointer(mutableAudioBufferList)
+        var ownedBytes = Data()
+        ownedBytes.reserveCapacity(expectedTotalBytes)
+
+        if targetFormat.isInterleaved || targetFormat.channelCount == 1 {
+            guard let first = bufferList.first,
+                  let baseAddress = first.mData,
+                  Int(first.mDataByteSize) >= expectedTotalBytes
+            else {
+                return nil
+            }
+            ownedBytes.append(
+                baseAddress.assumingMemoryBound(to: UInt8.self),
+                count: expectedTotalBytes
+            )
+        } else {
+            let expectedBytesPerChannel = frames * targetFormat.bytesPerSample
+            guard bufferList.count >= targetFormat.channelCount else {
+                return nil
+            }
+            for channelIndex in 0..<targetFormat.channelCount {
+                let audioBuffer = bufferList[channelIndex]
+                guard let baseAddress = audioBuffer.mData,
+                      Int(audioBuffer.mDataByteSize) >= expectedBytesPerChannel
+                else {
+                    return nil
+                }
+                ownedBytes.append(
+                    baseAddress.assumingMemoryBound(to: UInt8.self),
+                    count: expectedBytesPerChannel
+                )
+            }
+        }
+
+        guard ownedBytes.count == expectedTotalBytes else {
+            return nil
+        }
+
+        return STTPCMChunk(
+            generation: generation,
+            format: targetFormat,
+            frameCount: frames,
+            streamTime: streamTime,
+            duration: duration,
+            monotonicAnchor: monotonicAnchor,
+            data: ownedBytes
+        )
+    }
+}
+
+extension STTPCMChunk {
+    /// Materializes a fresh, owned `AVAudioPCMBuffer` matching `avFormat` for Apple SpeechAnalyzer.
+    func makeAVAudioPCMBuffer(format avFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard hasValidByteCount,
+              avFormat.sttPCMFormat == format,
+              frameCount <= Int(AVAudioFrameCount.max)
+        else {
+            return nil
+        }
+
+        let frameLength = AVAudioFrameCount(frameCount)
+        let capacity = max(AVAudioFrameCount(1), frameLength)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: avFormat, frameCapacity: capacity) else {
+            return nil
+        }
+        buffer.frameLength = frameLength
+        guard frameCount > 0 else {
+            return buffer
+        }
+
+        let bufferList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let expectedTotalBytes = expectedByteCount
+
+        let copied: Bool = data.withUnsafeBytes { rawSource in
+            guard let sourceBase = rawSource.baseAddress else {
+                return false
+            }
+
+            if format.isInterleaved || format.channelCount == 1 {
+                guard let first = bufferList.first,
+                      let destination = first.mData,
+                      Int(first.mDataByteSize) >= expectedTotalBytes
+                else {
+                    return false
+                }
+                memcpy(destination, sourceBase, expectedTotalBytes)
+                return true
+            } else {
+                let bytesPerChannel = frameCount * format.bytesPerSample
+                guard bufferList.count >= format.channelCount else {
+                    return false
+                }
+                for channelIndex in 0..<format.channelCount {
+                    let audioBuffer = bufferList[channelIndex]
+                    guard let destination = audioBuffer.mData,
+                          Int(audioBuffer.mDataByteSize) >= bytesPerChannel
+                    else {
+                        return false
+                    }
+                    let sourceOffset = sourceBase.advanced(by: channelIndex * bytesPerChannel)
+                    memcpy(destination, sourceOffset, bytesPerChannel)
+                }
+                return true
+            }
+        }
+
+        return copied ? buffer : nil
+    }
+}
+
+// MARK: - AudioInputBridge
+
 /// Bridges ScreenCaptureKit audio callbacks on a dedicated serial queue into a bounded,
-/// analyzer-format `AsyncStream<AnalyzerInput>` plus monotonic signal-activity events.
+/// provider-format `AsyncStream<STTPCMChunk>` plus monotonic signal-activity events.
 ///
 /// Concurrency invariant (`@unchecked Sendable`):
-/// - `generation`, `targetFormat`, `configuration`, `processingQueue`, `analyzerInputs`, and
-///   `events` are immutable after initialization.
+/// - `generation`, `targetPCMFormat`, `targetFormat`, `configuration`, `processingQueue`,
+///   `pcmChunks`, and `events` are immutable after initialization.
 /// - `converter`, `streamOriginPTS`, `expectedNextPTS`, and `emittedTargetFrames` are accessed
 ///   exclusively on `processingQueue`.
-/// - `lifecycleLock` guards the `isClosed` flag and ensures both stream continuations are
-///   finished at most once.
+/// - `lifecycleLock` guards `isClosed` and ensures both stream continuations finish at most once.
 final class AudioInputBridge: @unchecked Sendable {
     private struct LifecycleState {
         var isClosed: Bool = false
-        var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
+        var chunkContinuation: AsyncStream<STTPCMChunk>.Continuation?
         var eventContinuation: AsyncStream<AudioBridgeEvent>.Continuation?
     }
 
     let generation: UInt64
-    let targetFormat: AVAudioFormat
+    let targetPCMFormat: STTPCMFormat
+    let targetFormat: AVAudioFormat?
     let configuration: AudioInputBridgeConfiguration
     let processingQueue: DispatchQueue
-    let analyzerInputs: AsyncStream<AnalyzerInput>
+    let pcmChunks: AsyncStream<STTPCMChunk>
     let events: AsyncStream<AudioBridgeEvent>
 
     private let lifecycleLock: OSAllocatedUnfairLock<LifecycleState>
@@ -68,19 +263,20 @@ final class AudioInputBridge: @unchecked Sendable {
 
     init(
         generation: UInt64,
-        targetFormat: AVAudioFormat,
+        targetFormat targetPCMFormat: STTPCMFormat,
         configuration: AudioInputBridgeConfiguration = AudioInputBridgeConfiguration()
     ) {
         self.generation = generation
-        self.targetFormat = targetFormat
+        self.targetPCMFormat = targetPCMFormat
+        self.targetFormat = AVAudioFormat(sttPCMFormat: targetPCMFormat)
         self.configuration = configuration
         self.processingQueue = DispatchQueue(
             label: "com.rizkydarm.InterviewNoteHelper.audio-bridge.\(generation)",
             qos: .userInitiated
         )
 
-        let (inputStream, inputContinuation) = AsyncStream.makeStream(
-            of: AnalyzerInput.self,
+        let (chunkStream, chunkContinuation) = AsyncStream.makeStream(
+            of: STTPCMChunk.self,
             bufferingPolicy: .bufferingOldest(configuration.maxBufferedInputs)
         )
         let (eventStream, eventContinuation) = AsyncStream.makeStream(
@@ -88,14 +284,32 @@ final class AudioInputBridge: @unchecked Sendable {
             bufferingPolicy: .unbounded
         )
 
-        self.analyzerInputs = inputStream
+        self.pcmChunks = chunkStream
         self.events = eventStream
         self.lifecycleLock = OSAllocatedUnfairLock(
             initialState: LifecycleState(
                 isClosed: false,
-                inputContinuation: inputContinuation,
+                chunkContinuation: chunkContinuation,
                 eventContinuation: eventContinuation
             )
+        )
+    }
+
+    convenience init(
+        generation: UInt64,
+        targetFormat avFormat: AVAudioFormat,
+        configuration: AudioInputBridgeConfiguration = AudioInputBridgeConfiguration()
+    ) {
+        let pcmFormat = avFormat.sttPCMFormat ?? STTPCMFormat(
+            sampleRate: avFormat.sampleRate,
+            channelCount: Int(avFormat.channelCount),
+            sampleFormat: .float32,
+            isInterleaved: avFormat.isInterleaved
+        )
+        self.init(
+            generation: generation,
+            targetFormat: pcmFormat,
+            configuration: configuration
         )
     }
 
@@ -188,18 +402,18 @@ final class AudioInputBridge: @unchecked Sendable {
     /// queue-confined converter and timing state.
     func close() {
         let continuations: (
-            AsyncStream<AnalyzerInput>.Continuation?,
+            AsyncStream<STTPCMChunk>.Continuation?,
             AsyncStream<AudioBridgeEvent>.Continuation?
         ) = lifecycleLock.withLock { state in
             guard !state.isClosed else {
                 return (nil, nil)
             }
             state.isClosed = true
-            let inputs = state.inputContinuation
+            let chunks = state.chunkContinuation
             let events = state.eventContinuation
-            state.inputContinuation = nil
+            state.chunkContinuation = nil
             state.eventContinuation = nil
-            return (inputs, events)
+            return (chunks, events)
         }
 
         continuations.0?.finish()
@@ -225,6 +439,11 @@ final class AudioInputBridge: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(processingQueue))
 
         guard !isClosed else {
+            return
+        }
+
+        guard let targetFormat else {
+            failAndClose(.conversion)
             return
         }
 
@@ -276,7 +495,7 @@ final class AudioInputBridge: @unchecked Sendable {
         if ownedBuffer.format == targetFormat {
             outputBuffer = ownedBuffer
         } else {
-            guard let converted = convertToTargetFormat(ownedBuffer) else {
+            guard let converted = convertToTargetFormat(ownedBuffer, targetFormat: targetFormat) else {
                 failAndClose(.conversion)
                 return
             }
@@ -297,18 +516,26 @@ final class AudioInputBridge: @unchecked Sendable {
         let endFrames = startFrames + Int64(outputBuffer.frameLength)
         emittedTargetFrames = endFrames
 
-        let timescale = CMTimeScale(max(1, Int32(targetSampleRate.rounded())))
-        let bufferStartTime = CMTime(value: startFrames, timescale: timescale)
-        let analyzerInput = AnalyzerInput(buffer: outputBuffer, bufferStartTime: bufferStartTime)
+        let startMicros = Int64(((Double(startFrames) / targetSampleRate) * 1_000_000.0).rounded())
+        let endMicros = Int64(((Double(endFrames) / targetSampleRate) * 1_000_000.0).rounded())
+        let streamTime = Duration.microseconds(max(0, startMicros))
+        let chunkDuration = Duration.microseconds(max(0, endMicros - startMicros))
 
-        let startSeconds = Double(startFrames) / targetSampleRate
-        let endSeconds = Double(endFrames) / targetSampleRate
-        let activityRange = Duration.seconds(startSeconds)..<Duration.seconds(endSeconds)
+        guard let chunk = outputBuffer.makeOwnedSTTPCMChunk(
+            generation: generation,
+            format: targetPCMFormat,
+            streamTime: streamTime,
+            duration: chunkDuration,
+            monotonicAnchor: observedAt
+        ) else {
+            failAndClose(.conversion)
+            return
+        }
 
-        let yieldResult = yieldAnalyzerInput(analyzerInput)
+        let yieldResult = yieldChunk(chunk)
         switch yieldResult {
         case .enqueued:
-            yieldEvent(.activity(range: activityRange, isSpeechActive: isSpeechActive, observedAt: observedAt))
+            yieldEvent(.activity(range: chunk.streamRange, isSpeechActive: isSpeechActive, observedAt: observedAt))
         case .dropped:
             // Bounded pipeline overflow: never silently drop audio; trigger discontinuity reset.
             failAndClose(.discontinuity)
@@ -317,7 +544,10 @@ final class AudioInputBridge: @unchecked Sendable {
         }
     }
 
-    private func convertToTargetFormat(_ sourceBuffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    private func convertToTargetFormat(
+        _ sourceBuffer: AVAudioPCMBuffer,
+        targetFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
         dispatchPrecondition(condition: .onQueue(processingQueue))
 
         let activeConverter: AVAudioConverter
@@ -335,7 +565,7 @@ final class AudioInputBridge: @unchecked Sendable {
         let estimatedFrames = ceil(Double(sourceBuffer.frameLength) * sampleRateRatio)
         let outputCapacity = max(AVAudioFrameCount(1), AVAudioFrameCount(estimatedFrames) + 64)
 
-        // Fresh buffer allocated per transfer; never recycled while consumed by SpeechAnalyzer.
+        // Fresh buffer allocated per transfer; never recycled across downstream consumers.
         guard let outputBuffer = AVAudioPCMBuffer(
             pcmFormat: targetFormat,
             frameCapacity: outputCapacity
@@ -362,17 +592,17 @@ final class AudioInputBridge: @unchecked Sendable {
         return outputBuffer
     }
 
-    private func yieldAnalyzerInput(
-        _ input: AnalyzerInput
-    ) -> AsyncStream<AnalyzerInput>.Continuation.YieldResult {
-        let continuation: AsyncStream<AnalyzerInput>.Continuation? = lifecycleLock.withLock { state in
+    private func yieldChunk(
+        _ chunk: STTPCMChunk
+    ) -> AsyncStream<STTPCMChunk>.Continuation.YieldResult {
+        let continuation: AsyncStream<STTPCMChunk>.Continuation? = lifecycleLock.withLock { state in
             guard !state.isClosed else { return nil }
-            return state.inputContinuation
+            return state.chunkContinuation
         }
         guard let continuation else {
             return .terminated
         }
-        return continuation.yield(input)
+        return continuation.yield(chunk)
     }
 
     private func yieldEvent(_ event: AudioBridgeEvent) {
@@ -385,18 +615,18 @@ final class AudioInputBridge: @unchecked Sendable {
 
     private func failAndClose(_ failure: AudioFailure) {
         let continuations: (
-            AsyncStream<AnalyzerInput>.Continuation?,
+            AsyncStream<STTPCMChunk>.Continuation?,
             AsyncStream<AudioBridgeEvent>.Continuation?
         ) = lifecycleLock.withLock { state in
             guard !state.isClosed else {
                 return (nil, nil)
             }
             state.isClosed = true
-            let inputs = state.inputContinuation
+            let chunks = state.chunkContinuation
             let events = state.eventContinuation
-            state.inputContinuation = nil
+            state.chunkContinuation = nil
             state.eventContinuation = nil
-            return (inputs, events)
+            return (chunks, events)
         }
 
         continuations.0?.finish()

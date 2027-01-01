@@ -1,6 +1,47 @@
 // swift-tools-version: 5.9
 
+import Foundation
 import PackageDescription
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let tinyASRXCFrameworkPath = packageDir
+    .appendingPathComponent("Vendor/CTinyASR.xcframework")
+    .path
+let requireTinyASR = ProcessInfo.processInfo.environment["INTERVIEW_HELPER_REQUIRE_TINYASR"] == "1"
+let includeTinyASR = requireTinyASR || FileManager.default.fileExists(atPath: tinyASRXCFrameworkPath)
+
+var appDependencies: [Target.Dependency] = [
+    .product(name: "NoteCore", package: "NoteCore"),
+]
+var testDependencies: [Target.Dependency] = [
+    "InterviewHelperApp",
+    .product(name: "NoteCore", package: "NoteCore"),
+]
+var targets: [Target] = []
+
+if includeTinyASR {
+    targets.append(
+        .binaryTarget(
+            name: "CTinyASR",
+            path: "Vendor/CTinyASR.xcframework"
+        )
+    )
+    appDependencies.append("CTinyASR")
+    testDependencies.append("CTinyASR")
+}
+
+targets.append(
+    .executableTarget(
+        name: "InterviewHelperApp",
+        dependencies: appDependencies
+    )
+)
+targets.append(
+    .testTarget(
+        name: "InterviewHelperAppTests",
+        dependencies: testDependencies
+    )
+)
 
 let package = Package(
     name: "InterviewHelperApp",
@@ -10,19 +51,5 @@ let package = Package(
     dependencies: [
         .package(path: "../NoteCore"),
     ],
-    targets: [
-        .executableTarget(
-            name: "InterviewHelperApp",
-            dependencies: [
-                .product(name: "NoteCore", package: "NoteCore"),
-            ]
-        ),
-        .testTarget(
-            name: "InterviewHelperAppTests",
-            dependencies: [
-                "InterviewHelperApp",
-                .product(name: "NoteCore", package: "NoteCore"),
-            ]
-        ),
-    ]
+    targets: targets
 )

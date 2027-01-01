@@ -11,6 +11,11 @@ on:
         options:
           - candidate
           - release
+      bypass_tinyasr_cache:
+        description: "Force a cold tinyASR XCFramework build (bypass cache)"
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [main]
     tags: ["v*"]
@@ -18,6 +23,8 @@ on:
     paths:
       - "InterviewHelperApp/**"
       - "NoteCore/**"
+      - "ThirdParty/tinyasr/**"
+      - "Scripts/build-tinyasr-xcframework.sh"
       - ".github/workflows/macos.yml"
 
 permissions:
@@ -47,11 +54,62 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Xcode version
-        run: xcodebuild -version
-      - name: Run app tests
+
+      - name: Load pinned tinyASR inputs and SDK identity
+        id: tinyasr_env
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          source ThirdParty/tinyasr/PINNED.env
+          SDK_BUILD="$(xcrun -sdk macosx --show-sdk-build-version)"
+          echo "commit=${TINYASR_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "lock_sha=${TINYASR_CARGO_LOCK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "header_sha=${TINYASR_HEADER_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "map_sha=${TINYASR_MODULEMAP_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "toolchain=${TINYASR_RUST_TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "target=${TINYASR_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "features=${TINYASR_FEATURES}" >> "$GITHUB_OUTPUT"
+          echo "minos=${TINYASR_MACOS_DEPLOYMENT_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "sdk_build=${SDK_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "tinyASR cache key inputs: commit=${TINYASR_COMMIT}, rust=${TINYASR_RUST_TOOLCHAIN}, target=${TINYASR_TARGET}, features=${TINYASR_FEATURES}, minos=${TINYASR_MACOS_DEPLOYMENT_TARGET}, sdk=${SDK_BUILD}"
+
+      - name: Restore cached CTinyASR.xcframework
+        id: tinyasr_cache
+        uses: actions/cache@v4
+        with:
+          path: InterviewHelperApp/Vendor/CTinyASR.xcframework
+          key: tinyasr-xcf-${{ runner.os }}-${{ steps.tinyasr_env.outputs.target }}-${{ steps.tinyasr_env.outputs.commit }}-${{ steps.tinyasr_env.outputs.lock_sha }}-${{ steps.tinyasr_env.outputs.header_sha }}-${{ steps.tinyasr_env.outputs.map_sha }}-${{ steps.tinyasr_env.outputs.toolchain }}-${{ steps.tinyasr_env.outputs.features }}-${{ steps.tinyasr_env.outputs.minos }}-${{ steps.tinyasr_env.outputs.sdk_build }}
+
+      - name: Install pinned Rust toolchain (cache miss)
+        if: steps.tinyasr_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tinyasr_env.outputs.toolchain }}
+          targets: ${{ steps.tinyasr_env.outputs.target }}
+          components: llvm-tools
+
+      - name: Build or verify CTinyASR.xcframework
+        run: |
+          set -euo pipefail
+          START_TS="$(date +%s)"
+          if [ "${{ steps.tinyasr_cache.outputs.cache-hit }}" = "true" ]; then
+            ./Scripts/build-tinyasr-xcframework.sh --verify-only
+            MODE="warm-cache"
+          else
+            ./Scripts/build-tinyasr-xcframework.sh
+            MODE="cold-build"
+          fi
+          END_TS="$(date +%s)"
+          echo "tinyASR XCFramework step (${MODE}) completed in $((END_TS - START_TS))s"
+
+      - name: Run app tests (with CTinyASR linked)
+        env:
+          INTERVIEW_HELPER_REQUIRE_TINYASR: "1"
         run: swift test --package-path InterviewHelperApp
-      - name: Build app (unsigned)
+
+      - name: Build app (unsigned, verify CTinyASR link)
+        env:
+          INTERVIEW_HELPER_REQUIRE_TINYASR: "1"
         run: |
           set -euo pipefail
           if ls InterviewHelperApp/*.xcodeproj >/dev/null 2>&1; then
@@ -59,7 +117,10 @@ jobs:
               -scheme InterviewHelperApp -configuration Debug \
               CODE_SIGNING_ALLOWED=NO build
           else
-            swift build --package-path InterviewHelperApp
+            swift build --arch arm64 --package-path InterviewHelperApp
+            BIN_DIR="$(swift build --arch arm64 --package-path InterviewHelperApp --show-bin-path)"
+            BIN_PATH="${BIN_DIR}/InterviewHelperApp"
+            ./Scripts/build-tinyasr-xcframework.sh --verify-binary "${BIN_PATH}"
           fi
 
   package:
@@ -112,11 +173,61 @@ jobs:
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "Channel: ${CHANNEL}, ref: ${GIT_REF}, commit: ${GITHUB_SHA} (short: ${SHORT_SHA}), run attempt: ${GITHUB_RUN_ATTEMPT}"
 
-      - name: Run app tests
+      - name: Load pinned tinyASR inputs and SDK identity
+        id: tinyasr_env
+        run: |
+          set -euo pipefail
+          source ThirdParty/tinyasr/PINNED.env
+          SDK_BUILD="$(xcrun -sdk macosx --show-sdk-build-version)"
+          echo "commit=${TINYASR_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "lock_sha=${TINYASR_CARGO_LOCK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "header_sha=${TINYASR_HEADER_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "map_sha=${TINYASR_MODULEMAP_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "toolchain=${TINYASR_RUST_TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "target=${TINYASR_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "features=${TINYASR_FEATURES}" >> "$GITHUB_OUTPUT"
+          echo "minos=${TINYASR_MACOS_DEPLOYMENT_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "sdk_build=${SDK_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached CTinyASR.xcframework
+        id: tinyasr_cache
+        if: ${{ inputs.bypass_tinyasr_cache != true && !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/cache@v4
+        with:
+          path: InterviewHelperApp/Vendor/CTinyASR.xcframework
+          key: tinyasr-xcf-${{ runner.os }}-${{ steps.tinyasr_env.outputs.target }}-${{ steps.tinyasr_env.outputs.commit }}-${{ steps.tinyasr_env.outputs.lock_sha }}-${{ steps.tinyasr_env.outputs.header_sha }}-${{ steps.tinyasr_env.outputs.map_sha }}-${{ steps.tinyasr_env.outputs.toolchain }}-${{ steps.tinyasr_env.outputs.features }}-${{ steps.tinyasr_env.outputs.minos }}-${{ steps.tinyasr_env.outputs.sdk_build }}
+
+      - name: Install pinned Rust toolchain (cold or release build)
+        if: steps.tinyasr_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.tinyasr_env.outputs.toolchain }}
+          targets: ${{ steps.tinyasr_env.outputs.target }}
+          components: llvm-tools
+
+      - name: Build or verify CTinyASR.xcframework
+        run: |
+          set -euo pipefail
+          START_TS="$(date +%s)"
+          if [ "${{ steps.tinyasr_cache.outputs.cache-hit }}" = "true" ]; then
+            ./Scripts/build-tinyasr-xcframework.sh --verify-only
+            MODE="warm-cache"
+          else
+            ./Scripts/build-tinyasr-xcframework.sh
+            MODE="cold-build"
+          fi
+          END_TS="$(date +%s)"
+          echo "tinyASR XCFramework step (${MODE}) completed in $((END_TS - START_TS))s"
+
+      - name: Run app tests (with CTinyASR linked)
+        env:
+          INTERVIEW_HELPER_REQUIRE_TINYASR: "1"
         run: swift test --package-path InterviewHelperApp
 
       - name: Build Release (arm64)
         id: build
+        env:
+          INTERVIEW_HELPER_REQUIRE_TINYASR: "1"
         run: |
           set -euo pipefail
           BUILD_FLAGS=(-c release --arch arm64 --package-path InterviewHelperApp)
@@ -126,6 +237,9 @@ jobs:
           test -f "${BIN_PATH}"
           file "${BIN_PATH}"
           lipo -archs "${BIN_PATH}" | grep -qw arm64
+
+          # Verify tinyASR runtime is statically linked inside the executable (no external dylib).
+          ./Scripts/build-tinyasr-xcframework.sh --verify-binary "${BIN_PATH}"
 
           BUILD_VERSION_OUT="$(otool -l "${BIN_PATH}")"
           BIN_MINOS="$(printf '%s\n' "${BUILD_VERSION_OUT}" | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
@@ -168,6 +282,8 @@ jobs:
 
           cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
           chmod +x "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
+          cp "ThirdParty/tinyasr/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          test -s "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
           echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
 
@@ -198,6 +314,7 @@ jobs:
           mkdir -p "${VERIFY_DIR}"
           ditto -x -k "${ZIP_PATH}" "${VERIFY_DIR}"
           codesign --verify --strict --verbose=2 "${VERIFY_DIR}/InterviewNoteHelper.app"
+          test -s "${VERIFY_DIR}/InterviewNoteHelper.app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
           (cd "${RUNNER_TEMP}" && shasum -a 256 "${ARTIFACT_NAME}.zip" > "${ARTIFACT_NAME}.zip.sha256")
           cat "${RUNNER_TEMP}/${ARTIFACT_NAME}.zip.sha256"
