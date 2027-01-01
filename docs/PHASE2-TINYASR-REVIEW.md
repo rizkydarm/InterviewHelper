@@ -38,3 +38,15 @@ Reviewed PR #40 at `fe90c0d4a9a2`. All 152 NoteCore tests passed locally on Linu
 4. **Open — replay hides decoder delay.** `STTContracts.swift:360–377` awaits each append before timestamping the next activity. Live capture uses separate tasks (`SystemAudioService.swift:532–565`). In a Linux replay probe with speech at +0/+100 ms and silence at +700 ms, a 1.2 s first append moved speech end to +1.2024 s. Detection at +1.2036 s yielded ~1.2 ms latency instead of ~1.1 s. Preserve capture anchors independently of decoding and test the public harness under delay. The passing eight-turn test calls `ReplayDetector` directly.
 5. **Closed — staging cleanup.** `TinyASRModelInstaller.swift:234–271` checks both directories before traversal and requires a named UUID directory with a regular, empty ownership marker. Unmarked entries and external sentinels survived linked-entry and linked-root tests (`TinyASRModelTests.swift:524–563`).
 6. **Partial — native smoke passed, artifact unverified.** Both macOS runs verified assets and passed Japanese decode and drain (`TinyASRSTTTests.swift:338–396`). The extracted manifest, arm64 and macOS 26 checks in `macos.yml:330–338` never ran on the merge. Require a successful cold package run through ZIP verification and the remaining release evidence in the [Phase 2 plan](PHASE2-TINYASR-PLAN.md#verification-and-release-gates).
+
+## 2027-01-01 · Astra · Round 3 · APPROVE
+
+**Approve the Phase 2 implementation** at `main` `e46f1aa847ed`. Findings 1, 3 and 5 remain closed. All 153 NoteCore tests passed locally on Linux x86_64 with Swift 6.4.4. The [main macOS package job](https://github.com/rizkydarm/InterviewHelper/actions/runs/53126329795/job/164512698993) passed all 113 app tests and uploaded the verified ZIP.
+
+- **2 — Closed.** PR #41 reads and asserts v1 before sending v2 (`SystemAudioTests.swift:605–616`). The lifecycle test and separate stalled-consumer tests passed.
+- **4 — Closed.** PR #41 schedules capture from the original anchors independently of decoder appends (`STTContracts.swift:360–390`). The public replay test (`STTContractsTests.swift:261–307`) detected one question and measured at least 1.1 s from speech end after a 1.2 s first append.
+- **6 — Implementation closed.** Native Japanese decode produced finals. PR #42 corrected the `lipo` argument order. After clean extraction, CI verified the signature, notices, exact manifest, arm64 slice and macOS 26.0 minimum in both the executable and Info.plist (`macos.yml:330–338`).
+
+**Release evidence pending.** The job restored a cached XCFramework. A cold arm64 package run through ZIP verification (`bypass_tinyasr_cache=true`) and verification of the tag-produced v0.2.0 pre-release remain open under the [release gates](PHASE2-TINYASR-PLAN.md#verification-and-release-gates).
+
+**Mac acceptance pending.** Muse still needs clean-Mac launch and permissions from the distributed ZIP, offline recovery and fallback checks, and the M1 8 GB Zoom comparison against Apple for accuracy, latency and resource use.
