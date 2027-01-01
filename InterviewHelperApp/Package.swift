@@ -11,13 +11,15 @@ let requireTinyASR = ProcessInfo.processInfo.environment["INTERVIEW_HELPER_REQUI
 let includeTinyASR = requireTinyASR || FileManager.default.fileExists(atPath: tinyASRXCFrameworkPath)
 
 var appDependencies: [Target.Dependency] = [
+    "CTapInput",
     .product(name: "NoteCore", package: "NoteCore"),
 ]
 var testDependencies: [Target.Dependency] = [
+    "CTapInput",
     "InterviewHelperApp",
     .product(name: "NoteCore", package: "NoteCore"),
 ]
-var targets: [Target] = []
+var targets: [Target] = [.target(name: "CTapInput")]
 
 if includeTinyASR {
     targets.append(

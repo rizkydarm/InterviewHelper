@@ -10,8 +10,20 @@ import ScreenCaptureKit
 
 enum AudioPermissionCheckResult: Sendable, Equatable {
     case granted
+    case checkedAtStart
     case needsPrompt
     case denied
+}
+
+enum CaptureStartupError: Error, Equatable {
+    // Only API unavailability is currently verified to be safe for compatibility fallback.
+    case unsupportedTapAPI
+    case compatibilityDeclined
+}
+
+struct NativeCaptureStartFailure: Error {
+    let failure: AudioFailure
+    let cleanup: Task<Void, Never>
 }
 
 protocol AudioPipelineClock: Sendable {
@@ -25,10 +37,18 @@ struct SystemAudioClock: AudioPipelineClock {
 protocol SystemAudioCaptureSession: Sendable {
     var pcmChunks: AsyncStream<STTPCMChunk> { get }
     var events: AsyncStream<AudioBridgeEvent> { get }
+    var terminalFailure: AudioFailure? { get }
+    func retireInput()
     func stop() async
 }
 
+extension SystemAudioCaptureSession {
+    var terminalFailure: AudioFailure? { nil }
+    func retireInput() {}
+}
+
 protocol SystemAudioCaptureBackend: Sendable {
+    func canStartNewCapture() async -> Bool
     func checkSystemAudioPermission() async -> AudioPermissionCheckResult
     func requestSystemAudioPermission() async -> Bool
     func startCapture(
@@ -37,34 +57,20 @@ protocol SystemAudioCaptureBackend: Sendable {
     ) async throws -> any SystemAudioCaptureSession
 }
 
+extension SystemAudioCaptureBackend {
+    func canStartNewCapture() async -> Bool { true }
+}
+
+final class CaptureDisposalGate: Sendable {
+    private let blocked = OSAllocatedUnfairLock(initialState: false)
+    var canStart: Bool { blocked.withLock { !$0 } }
+    func block() { blocked.withLock { $0 = true } }
+}
+
 struct STTProviderFallbackInfo: Sendable, Equatable {
     let requestedProvider: STTProviderID
     let activeProvider: STTProviderID
     let reason: String
-}
-
-// MARK: - Weak Stop Relay
-
-/// Breaks the session -> proxy -> callback -> session retain cycle by storing only a weak
-/// target reference and allowing deterministic detachment on every exit path.
-final class CaptureSessionStopRelay<Target: AnyObject & Sendable>: @unchecked Sendable {
-    private struct Box: @unchecked Sendable {
-        weak var target: Target?
-    }
-
-    private let lock = OSAllocatedUnfairLock<Box>(initialState: Box(target: nil))
-
-    func attach(_ target: Target) {
-        lock.withLock { $0.target = target }
-    }
-
-    func detach() {
-        lock.withLock { $0.target = nil }
-    }
-
-    func currentTarget() -> Target? {
-        lock.withLock { $0.target }
-    }
 }
 
 // MARK: - SystemAudioService Actor
@@ -75,6 +81,7 @@ actor SystemAudioService: InterviewAudioService {
         private struct State {
             var isFinished = false
             var lastStatus: AudioStatus?
+            var shownPermissions: [AudioPermission] = []
         }
 
         let queue = BoundedTranscriptQueue<AudioEvent>()
@@ -88,6 +95,10 @@ actor SystemAudioService: InterviewAudioService {
         func emitStatus(_ status: AudioStatus) {
             lock.withLock { state in
                 guard state.lastStatus != status else { return }
+                if case .needsPermission(let permission) = status {
+                    guard !state.shownPermissions.contains(permission) else { return }
+                    state.shownPermissions.append(permission)
+                }
                 state.lastStatus = status
                 emit(.status(status), previewID: nil, state: &state)
             }
@@ -115,7 +126,7 @@ actor SystemAudioService: InterviewAudioService {
             queue.finish(terminal: status.map { .status($0) }) { event in
                 switch event {
                 case .status, .providerSelected, .providerUnavailable: true
-                case .volatile, .final, .questionEnd: false
+                case .playbackQuiet, .volatile, .final, .questionEnd: false
                 }
             }
         }
@@ -136,7 +147,10 @@ actor SystemAudioService: InterviewAudioService {
 
     private static let defaultLocaleIdentifier = "ja-JP"
 
+    private let disposalGate: CaptureDisposalGate
     private let captureBackend: any SystemAudioCaptureBackend
+    private let requestCompatibilityConsent: @Sendable () async -> Bool
+    private let screenCaptureFallback: (any SystemAudioCaptureBackend)?
     private let providerSelector: @Sendable () -> any STTProvider
     private let experimentalProvider: (any STTProvider)?
     private let fallbackProvider: (any STTProvider)?
@@ -151,19 +165,24 @@ actor SystemAudioService: InterviewAudioService {
     private(set) var activeProviderID: STTProviderID?
     private(set) var activeFallbackInfo: STTProviderFallbackInfo?
 
-    init(experimentalProvider: (any STTProvider)? = nil) {
+    init(
+        experimentalProvider: (any STTProvider)? = nil,
+        requestCompatibilityConsent: @escaping @Sendable () async -> Bool = { false }
+    ) {
         let appleProvider = AppleSTTProvider()
-        self.captureBackend = LiveScreenCaptureBackend()
-        self.providerSelector = { appleProvider }
-        self.experimentalProvider = experimentalProvider
-        self.fallbackProvider = experimentalProvider == nil ? nil : appleProvider
-        self.localeIdentifier = Self.defaultLocaleIdentifier
-        self.detectorConfiguration = QuestionDetector.Configuration()
-        self.clock = SystemAudioClock()
+        self.init(
+            requestCompatibilityConsent: requestCompatibilityConsent,
+            providerSelector: { appleProvider },
+            fallbackProvider: experimentalProvider == nil ? nil : appleProvider,
+            experimentalProvider: experimentalProvider
+        )
     }
 
     init(
-        captureBackend: any SystemAudioCaptureBackend = LiveScreenCaptureBackend(),
+        disposalGate: CaptureDisposalGate = CaptureDisposalGate(),
+        captureBackend: (any SystemAudioCaptureBackend)? = nil,
+        screenCaptureFallback: (any SystemAudioCaptureBackend)? = nil,
+        requestCompatibilityConsent: @escaping @Sendable () async -> Bool = { false },
         providerSelector: @escaping @Sendable () -> any STTProvider,
         fallbackProvider: (any STTProvider)? = nil,
         experimentalProvider: (any STTProvider)? = nil,
@@ -171,7 +190,12 @@ actor SystemAudioService: InterviewAudioService {
         detectorConfiguration: QuestionDetector.Configuration = QuestionDetector.Configuration(),
         clock: any AudioPipelineClock = SystemAudioClock()
     ) {
-        self.captureBackend = captureBackend
+        self.disposalGate = disposalGate
+        self.captureBackend = captureBackend ?? LiveCoreAudioTapBackend()
+        self.screenCaptureFallback = screenCaptureFallback ?? (
+            captureBackend == nil ? LiveScreenCaptureBackend(disposalGate: disposalGate) : nil
+        )
+        self.requestCompatibilityConsent = requestCompatibilityConsent
         self.providerSelector = providerSelector
         self.experimentalProvider = experimentalProvider
         self.fallbackProvider = fallbackProvider
@@ -181,7 +205,9 @@ actor SystemAudioService: InterviewAudioService {
     }
 
     init(
-        captureBackend: any SystemAudioCaptureBackend = LiveScreenCaptureBackend(),
+        captureBackend: (any SystemAudioCaptureBackend)? = nil,
+        screenCaptureFallback: (any SystemAudioCaptureBackend)? = nil,
+        requestCompatibilityConsent: @escaping @Sendable () async -> Bool = { false },
         provider: any STTProvider,
         fallbackProvider: (any STTProvider)? = nil,
         localeIdentifier: String = "ja-JP",
@@ -190,6 +216,8 @@ actor SystemAudioService: InterviewAudioService {
     ) {
         self.init(
             captureBackend: captureBackend,
+            screenCaptureFallback: screenCaptureFallback,
+            requestCompatibilityConsent: requestCompatibilityConsent,
             providerSelector: { provider },
             fallbackProvider: fallbackProvider,
             localeIdentifier: localeIdentifier,
@@ -286,6 +314,7 @@ actor SystemAudioService: InterviewAudioService {
         activeFallbackInfo = nil
         old.detector.reset()
         old.lastVolatile = nil
+        old.captureSession?.retireInput()
         old.sink.finish(withTerminalStatus: terminalStatus)
 
         let oldSTT = old.sttSession
@@ -348,7 +377,9 @@ actor SystemAudioService: InterviewAudioService {
     private func failCurrentSession(
         generation: UInt64,
         failure: AudioFailure,
-        origin: SessionFailureOrigin
+        origin: SessionFailureOrigin,
+        terminalStatus: AudioStatus? = nil,
+        startupCleanup: Task<Void, Never>? = nil
     ) async {
         guard var current = activeSession, current.generation == generation else {
             return
@@ -361,6 +392,7 @@ actor SystemAudioService: InterviewAudioService {
 
         let sttSession = current.sttSession
         let capture = current.captureSession
+        capture?.retireInput()
         let pumpTask = current.pcmPumpTask
         let activityTask = current.activityTask
         let transcriptTask = current.transcriptTask
@@ -377,6 +409,9 @@ actor SystemAudioService: InterviewAudioService {
         let teardown = Task<Void, Never> {
             if let existingTeardown {
                 await existingTeardown.value
+            }
+            if let startupCleanup {
+                await startupCleanup.value
             }
             if let capture {
                 await capture.stop()
@@ -421,7 +456,10 @@ actor SystemAudioService: InterviewAudioService {
             }
         }
         pendingTeardownTask = fullDrain
-        current.sink.finish(withTerminalStatus: .failed(failure))
+        if case .denied(let permission) = failure {
+            current.sink.emitStatus(.needsPermission(permission))
+        }
+        current.sink.finish(withTerminalStatus: terminalStatus ?? .failed(failure))
         await teardown.value
     }
 
@@ -438,13 +476,20 @@ actor SystemAudioService: InterviewAudioService {
             return
         }
 
-        // 1. System audio permission (shared ScreenCaptureKit boundary; blocks all providers on denial).
+        let tapDisposed = await captureBackend.canStartNewCapture()
+        guard isCurrent(generation: generation), !Task.isCancelled else { return }
+        guard tapDisposed, disposalGate.canStart else {
+            await failCurrentSession(generation: generation, failure: .capture, origin: .runLoop)
+            return
+        }
+
+        // 1. Handle permissions that can be checked before capture starts.
         let systemPermission = await captureBackend.checkSystemAudioPermission()
         guard isCurrent(generation: generation), !Task.isCancelled else {
             return
         }
         switch systemPermission {
-        case .granted:
+        case .granted, .checkedAtStart:
             break
         case .denied:
             sink.emitStatus(.needsPermission(.systemAudio))
@@ -495,16 +540,34 @@ actor SystemAudioService: InterviewAudioService {
         }
 
         activeSession?.sttSession = sttSession
-        activeProviderID = sttSession.providerID
-        activeFallbackInfo = preparedSession.fallbackInfo
 
-        // 3. Start shared audio-only ScreenCaptureKit pipeline targeting the provider's PCM format.
+        // 3. Start capture targeting the provider's PCM format.
         let captureSession: any SystemAudioCaptureSession
+        let listeningStatus: AudioStatus
         do {
-            captureSession = try await captureBackend.startCapture(
+            (captureSession, listeningStatus) = try await startCapture(
                 generation: generation,
-                targetFormat: sttSession.requiredPCMFormat
+                targetFormat: sttSession.requiredPCMFormat,
+                systemPermission: systemPermission,
+                sink: sink
             )
+        } catch let failure as NativeCaptureStartFailure {
+            if isCurrent(generation: generation), !Task.isCancelled {
+                await failCurrentSession(
+                    generation: generation, failure: failure.failure, origin: .runLoop,
+                    startupCleanup: failure.cleanup
+                )
+            } else {
+                await failure.cleanup.value
+            }
+            return
+        } catch CaptureStartupError.compatibilityDeclined {
+            if isCurrent(generation: generation), !Task.isCancelled {
+                await failCurrentSession(
+                    generation: generation, failure: .capture, origin: .runLoop, terminalStatus: .stopped
+                )
+            }
+            return
         } catch is CancellationError {
             if isCurrent(generation: generation), !Task.isCancelled {
                 await failCurrentSession(generation: generation, failure: .capture, origin: .runLoop)
@@ -524,11 +587,16 @@ actor SystemAudioService: InterviewAudioService {
 
         guard isCurrent(generation: generation), !Task.isCancelled else {
             await captureSession.stop()
-            await sttSession.cancel()
             return
         }
 
         activeSession?.captureSession = captureSession
+        if let failure = captureSession.terminalFailure {
+            await failCurrentSession(generation: generation, failure: failure, origin: .runLoop)
+            return
+        }
+        activeProviderID = sttSession.providerID
+        activeFallbackInfo = preparedSession.fallbackInfo
 
         // 4. Wire PCM forwarding, audio activity monitoring, and transcript streaming.
         let pcmPumpTask = Task<Void, Never> { [weak self] in
@@ -552,13 +620,34 @@ actor SystemAudioService: InterviewAudioService {
                     return
                 }
             }
+            if !Task.isCancelled {
+                await self?.failCurrentSession(
+                    generation: generation, failure: captureSession.terminalFailure ?? .capture, origin: .pcmPump
+                )
+            }
         }
 
         let activityTask = Task<Void, Never> { [weak self] in
+            var quietStart: Duration?
+            var showingQuietGuidance = false
             for await bridgeEvent in captureSession.events {
                 if Task.isCancelled { return }
                 switch bridgeEvent {
                 case .activity(let range, let isSpeechActive, let observedAt):
+                    if isSpeechActive {
+                        quietStart = nil
+                        if showingQuietGuidance {
+                            showingQuietGuidance = false
+                            sink.emitEvent(.playbackQuiet(false))
+                        }
+                    } else {
+                        let start = quietStart ?? range.lowerBound
+                        quietStart = start
+                        if !showingQuietGuidance, range.upperBound - start >= .seconds(8) {
+                            showingQuietGuidance = true
+                            sink.emitEvent(.playbackQuiet(true))
+                        }
+                    }
                     await self?.handleActivity(
                         range: range,
                         isSpeechActive: isSpeechActive,
@@ -604,7 +693,57 @@ actor SystemAudioService: InterviewAudioService {
         activeSession?.activityTask = activityTask
         activeSession?.transcriptTask = transcriptTask
         sink.emitEvent(.providerSelected(sttSession.providerID, fallbackReason: preparedSession.fallbackInfo?.reason))
-        sink.emitStatus(.listening)
+        sink.emitStatus(listeningStatus)
+    }
+
+    private func startCapture(
+        generation: UInt64,
+        targetFormat: STTPCMFormat,
+        systemPermission: AudioPermissionCheckResult,
+        sink: GenerationEventSink
+    ) async throws -> (any SystemAudioCaptureSession, AudioStatus) {
+        if systemPermission == .checkedAtStart {
+            sink.emitStatus(.needsPermission(.systemAudio))
+        }
+
+        do {
+            let session = try await captureBackend.startCapture(
+                generation: generation, targetFormat: targetFormat
+            )
+            return (session, systemPermission == .checkedAtStart ? .listeningWithCoreAudio : .listening)
+        } catch CaptureStartupError.unsupportedTapAPI {
+            try Task.checkCancellation()
+            guard isCurrent(generation: generation) else { throw CancellationError() }
+            guard let screenCaptureFallback else { throw AudioFailure.capture }
+
+            guard await requestCompatibilityConsent() else {
+                throw CaptureStartupError.compatibilityDeclined
+            }
+            try Task.checkCancellation()
+            guard isCurrent(generation: generation) else { throw CancellationError() }
+
+            let permission = await screenCaptureFallback.checkSystemAudioPermission()
+            try Task.checkCancellation()
+            guard isCurrent(generation: generation) else { throw CancellationError() }
+            if permission != .granted {
+                sink.emitStatus(.needsPermission(.screenCaptureFallback))
+            }
+            switch permission {
+            case .denied:
+                throw AudioFailure.denied(.screenCaptureFallback)
+            case .needsPrompt:
+                let granted = await screenCaptureFallback.requestSystemAudioPermission()
+                try Task.checkCancellation()
+                guard isCurrent(generation: generation) else { throw CancellationError() }
+                guard granted else { throw AudioFailure.denied(.screenCaptureFallback) }
+            case .granted, .checkedAtStart:
+                break
+            }
+            let session = try await screenCaptureFallback.startCapture(
+                generation: generation, targetFormat: targetFormat
+            )
+            return (session, .listeningWithScreenCaptureFallback)
+        }
     }
 
     private func prepareSTTSession(
@@ -913,154 +1052,124 @@ actor SystemAudioService: InterviewAudioService {
 
 // MARK: - Live macOS 26 ScreenCaptureKit Audio-Only Backend
 
-/// Concurrency invariant (`@unchecked Sendable`):
-/// - Immutable hardware handles (`stream`, `proxy`, `bridge`, `stopRelay`) plus lock-guarded
-///   lifecycle state (`isStopped`, `eventContinuation`, `bridgeTask`) ensure idempotent teardown.
+/// Native stop and output removal have one owner. Concurrent callers await its task.
 private final class LiveScreenCaptureSession: SystemAudioCaptureSession, @unchecked Sendable {
-    private struct State {
-        var isStopped: Bool = false
-        var eventContinuation: AsyncStream<AudioBridgeEvent>.Continuation?
-        var bridgeTask: Task<Void, Never>?
-    }
-
     let pcmChunks: AsyncStream<STTPCMChunk>
     let events: AsyncStream<AudioBridgeEvent>
+    var terminalFailure: AudioFailure? { bridge.terminalFailure }
+    var isDisposed: Bool { state.withLock { $0.disposed } }
 
     private let stream: SCStream
     private let proxy: ScreenCaptureAudioOutputProxy
+    private let streamEnded: OSAllocatedUnfairLock<Bool>
+    private let disposalGate: CaptureDisposalGate
     private let bridge: AudioInputBridge
-    private let stopRelay: CaptureSessionStopRelay<LiveScreenCaptureSession>
-    private let lock: OSAllocatedUnfairLock<State>
+
+    private struct State {
+        var started = false
+        var disposed = false
+        var cleanup: Task<Void, Never>?
+        var watchdog: DispatchSourceTimer?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     init(
-        stream: SCStream,
-        proxy: ScreenCaptureAudioOutputProxy,
-        bridge: AudioInputBridge,
-        stopRelay: CaptureSessionStopRelay<LiveScreenCaptureSession>,
-        events: AsyncStream<AudioBridgeEvent>,
-        eventContinuation: AsyncStream<AudioBridgeEvent>.Continuation
+        stream: SCStream, proxy: ScreenCaptureAudioOutputProxy, bridge: AudioInputBridge,
+        streamEnded: OSAllocatedUnfairLock<Bool>, disposalGate: CaptureDisposalGate
     ) {
         self.stream = stream
         self.proxy = proxy
+        self.streamEnded = streamEnded
+        self.disposalGate = disposalGate
         self.bridge = bridge
-        self.stopRelay = stopRelay
         self.pcmChunks = bridge.pcmChunks
-        self.events = events
-        self.lock = OSAllocatedUnfairLock(
-            initialState: State(
-                isStopped: false,
-                eventContinuation: eventContinuation,
-                bridgeTask: nil
-            )
-        )
+        self.events = bridge.events
     }
 
-    deinit {
-        stopRelay.detach()
-    }
-
-    func attachBridgeTask(_ task: Task<Void, Never>) {
-        let alreadyStopped: Bool = lock.withLock { state in
-            if state.isStopped {
-                return true
-            }
-            state.bridgeTask = task
-            return false
+    func markStarted() {
+        let startedAt = ContinuousClock.now
+        let watchdog = DispatchSource.makeTimerSource(queue: bridge.processingQueue)
+        watchdog.schedule(deadline: .now() + .seconds(3), repeating: .milliseconds(250))
+        watchdog.setEventHandler { [bridge] in
+            bridge.checkInputLiveness(since: startedAt)
         }
-        if alreadyStopped {
-            task.cancel()
+        state.withLock {
+            $0.started = true
+            $0.watchdog = watchdog
+            watchdog.resume()
         }
     }
 
-    func emitEvent(_ event: AudioBridgeEvent) {
-        let continuation: AsyncStream<AudioBridgeEvent>.Continuation? = lock.withLock { state in
-            guard !state.isStopped else { return nil }
-            return state.eventContinuation
+    func retireInput() {
+        state.withLock {
+            $0.watchdog?.cancel()
+            $0.watchdog = nil
         }
-        continuation?.yield(event)
-    }
-
-    func finishEvents() {
-        let continuation: AsyncStream<AudioBridgeEvent>.Continuation? = lock.withLock { state in
-            let cont = state.eventContinuation
-            state.eventContinuation = nil
-            return cont
-        }
-        continuation?.finish()
+        bridge.close()
     }
 
     func stop() async {
-        let snapshot: (
-            shouldTearDown: Bool,
-            continuation: AsyncStream<AudioBridgeEvent>.Continuation?,
-            bridgeTask: Task<Void, Never>?
-        ) = lock.withLock { state in
-            guard !state.isStopped else {
-                return (false, nil, nil)
+        retireInput()
+        let cleanup = state.withLock { state in
+            if let cleanup = state.cleanup { return cleanup }
+
+            let started = state.started
+            let cleanup = Task {
+                var stopped = !started
+                if started {
+                    do {
+                        try await self.stream.stopCapture()
+                        stopped = true
+                    } catch {
+                        // An already terminated stream has no running capture to stop.
+                        stopped = self.streamEnded.withLock { $0 }
+                    }
+                }
+
+                var detached = false
+                do {
+                    try self.stream.removeStreamOutput(self.proxy, type: .audio)
+                    detached = true
+                } catch {
+                    // Keep the stream and proxy if native disposal cannot be established.
+                }
+                await self.bridge.drainProcessingQueue()
+                let disposed = stopped && detached
+                if !disposed { self.disposalGate.block() }
+                self.state.withLock { $0.disposed = disposed }
             }
-            state.isStopped = true
-            let cont = state.eventContinuation
-            let task = state.bridgeTask
-            state.eventContinuation = nil
-            state.bridgeTask = nil
-            return (true, cont, task)
+            state.cleanup = cleanup
+            return cleanup
         }
-
-        guard snapshot.shouldTearDown else {
-            stopRelay.detach()
-            return
-        }
-
-        stopRelay.detach()
-
-        do {
-            try await stream.stopCapture()
-        } catch {
-            // Stream may already have stopped due to error or revocation.
-        }
-        do {
-            try stream.removeStreamOutput(proxy, type: .audio)
-        } catch {
-            // Output may already be detached.
-        }
-
-        bridge.close()
-
-        snapshot.bridgeTask?.cancel()
-        if let bridgeTask = snapshot.bridgeTask {
-            await bridgeTask.value
-        }
-
-        snapshot.continuation?.finish()
+        await cleanup.value
     }
 }
 
-struct LiveScreenCaptureBackend: SystemAudioCaptureBackend {
+actor LiveScreenCaptureBackend: SystemAudioCaptureBackend {
+    private let disposalGate: CaptureDisposalGate
+
+    init(disposalGate: CaptureDisposalGate) {
+        self.disposalGate = disposalGate
+    }
+
+    private var previousSession: LiveScreenCaptureSession?
     private static let zoomBundleIdentifier = "us.zoom.xos"
 
+    func canStartNewCapture() async -> Bool { previousSession?.isDisposed != false }
+
     func checkSystemAudioPermission() async -> AudioPermissionCheckResult {
-        if CGPreflightScreenCaptureAccess() {
-            return .granted
-        }
-        return .needsPrompt
+        CGPreflightScreenCaptureAccess() ? .granted : .checkedAtStart
     }
 
-    func requestSystemAudioPermission() async -> Bool {
-        do {
-            _ = try await SCShareableContent.excludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: false
-            )
-            return true
-        } catch {
-            return false
-        }
-    }
+    func requestSystemAudioPermission() async -> Bool { false }
 
     func startCapture(
         generation: UInt64,
         targetFormat: STTPCMFormat
     ) async throws -> any SystemAudioCaptureSession {
+        try Task.checkCancellation()
+        guard previousSession?.isDisposed != false else { throw AudioFailure.capture }
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(
@@ -1076,6 +1185,7 @@ struct LiveScreenCaptureBackend: SystemAudioCaptureBackend {
             throw ScreenCaptureAudioOutputProxy.classifyStreamError(error)
         }
 
+        try Task.checkCancellation()
         guard let display = Self.selectDisplayForZoomPlayback(in: content) else {
             throw AudioFailure.capture
         }
@@ -1102,69 +1212,44 @@ struct LiveScreenCaptureBackend: SystemAudioCaptureBackend {
             targetFormat: targetFormat
         )
 
-        let (eventStream, eventContinuation) = AsyncStream.makeStream(
-            of: AudioBridgeEvent.self,
-            bufferingPolicy: .unbounded
-        )
-
-        let stopRelay = CaptureSessionStopRelay<LiveScreenCaptureSession>()
+        let streamEnded = OSAllocatedUnfairLock(initialState: false)
         let proxy = ScreenCaptureAudioOutputProxy(
             generation: generation,
             bridge: bridge,
             onStreamStopped: { _, failure in
-                stopRelay.currentTarget()?.emitEvent(.failure(failure))
+                streamEnded.withLock { $0 = true }
+                bridge.processingQueue.async {
+                    bridge.failCaptureOnProcessingQueue(failure)
+                }
             }
         )
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: proxy)
         do {
-            try stream.addStreamOutput(
-                proxy,
-                type: .audio,
-                sampleHandlerQueue: bridge.processingQueue
-            )
+            try stream.addStreamOutput(proxy, type: .audio, sampleHandlerQueue: bridge.processingQueue)
         } catch {
-            stopRelay.detach()
             bridge.close()
-            eventContinuation.finish()
             throw AudioFailure.capture
         }
 
         let session = LiveScreenCaptureSession(
-            stream: stream,
-            proxy: proxy,
-            bridge: bridge,
-            stopRelay: stopRelay,
-            events: eventStream,
-            eventContinuation: eventContinuation
+            stream: stream, proxy: proxy, bridge: bridge, streamEnded: streamEnded, disposalGate: disposalGate
         )
-        stopRelay.attach(session)
-
-        let bridgeTask = Task<Void, Never> { [weak session] in
-            for await event in bridge.events {
-                if Task.isCancelled { return }
-                session?.emitEvent(event)
-                if case .failure = event {
-                    return
-                }
-            }
-            if !Task.isCancelled {
-                session?.finishEvents()
-            }
-        }
-        session.attachBridgeTask(bridgeTask)
-
+        previousSession = session
         do {
+            try Task.checkCancellation()
             try await stream.startCapture()
-        } catch is CancellationError {
-            await session.stop()
+            session.markStarted()
+            try await bridge.waitForInput()
+        } catch {
+            session.retireInput()
+            let cleanup = Task { await session.stop() }
             if Task.isCancelled {
+                await cleanup.value
                 throw CancellationError()
             }
-            throw AudioFailure.capture
-        } catch {
-            await session.stop()
-            throw ScreenCaptureAudioOutputProxy.classifyStreamError(error)
+            let failure = (error as? AudioFailure) ?? ScreenCaptureAudioOutputProxy.classifyStreamError(error)
+            throw NativeCaptureStartFailure(failure: failure, cleanup: cleanup)
         }
 
         return session

@@ -976,6 +976,26 @@ final class MatchCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testTinyASRCaptureFailuresDoNotOfferAppleRetry() async {
+        for failure: AudioFailure in [.capture, .conversion, .discontinuity, .denied(.systemAudio)] {
+            let h = makeHarness(settings: AppSettings(
+                isTranscriptVisible: true, textSize: .small, cliPath: nil, transcriptionProvider: .tinyASR
+            ))
+            h.coordinator.launch()
+            h.coordinator.send(.start)
+            await waitUntil { await h.audio.startGenerations.count == 1 }
+            guard let generation = await h.audio.startGenerations.first else { return }
+            await h.audio.emit(.providerSelected(.tinyASR, fallbackReason: nil), generation: generation)
+            await h.audio.emit(.status(.failed(failure)), generation: generation)
+            await waitUntil { !h.coordinator.lastRenderedState.isRunning }
+            XCTAssertFalse(h.coordinator.lastRenderedState.canRetryWithApple)
+            h.coordinator.send(.shortcut(.openSearch))
+            XCTAssertNotNil(h.coordinator.lastRenderedState.search)
+            await h.coordinator.shutdown()
+        }
+    }
+
+    @MainActor
     func testTinyASRFailureAllowsManualSearchAndOneSessionAppleRetry() async {
         let h = makeHarness(settings: AppSettings(
             isTranscriptVisible: true, textSize: .small, cliPath: nil, transcriptionProvider: .tinyASR

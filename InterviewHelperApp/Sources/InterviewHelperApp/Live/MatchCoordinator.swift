@@ -50,6 +50,7 @@ final class MatchCoordinator {
     private var activeProvider: TranscriptionProviderKind?
     private var transcriptionReason: String?
     private var canRetryWithApple = false
+    private var playbackQuiet = false
 
     private var modelStatus = "Checking model…"
     private var modelCanDelete = false
@@ -438,16 +439,24 @@ final class MatchCoordinator {
 
         switch event {
         case .status(let status):
+            if status == .stopped {
+                stopInterview(retainingAudioFailure: nil)
+                return
+            }
             if case .failed(let failure) = status {
                 canRetryWithApple = requestedProvider == .tinyASR && activeProvider != .apple &&
-                    failure != .denied(.systemAudio)
+                    failure.allowsAppleRetry
                 if canRetryWithApple, transcriptionReason == nil {
                     transcriptionReason = "tinyASR stopped. Retry transcription or use manual search."
                 }
                 stopInterview(retainingAudioFailure: failure)
                 return
             }
+            if status == .checking { playbackQuiet = false }
             latestAudioStatus = status
+            renderCurrentState()
+        case .playbackQuiet(let quiet):
+            playbackQuiet = quiet
             renderCurrentState()
         case .providerSelected(let provider, let reason):
             activeProvider = provider == .apple ? .apple : .tinyASR
@@ -1245,13 +1254,17 @@ final class MatchCoordinator {
             snapshot: snapshot
         )
 
+        var audioStatus = DisplayProjection.formatAudioStatus(latestAudioStatus)
+        if playbackQuiet, let status = audioStatus, isRunning {
+            audioStatus = status + " — check playback and recording access"
+        }
         let state = OverlayState(
             content: content,
             search: searchState,
             isRunning: isRunning,
             isTranscriptVisible: currentSettings.isTranscriptVisible,
             textSize: currentSettings.textSize,
-            audioStatus: DisplayProjection.formatAudioStatus(latestAudioStatus),
+            audioStatus: audioStatus,
             acpStatus: DisplayProjection.formatACPStatus(latestACPStatus),
             importMessages: importMessages,
             noteCount: snapshot.notes.count,

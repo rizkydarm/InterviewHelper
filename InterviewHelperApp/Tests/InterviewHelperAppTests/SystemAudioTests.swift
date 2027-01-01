@@ -1,5 +1,7 @@
 import AVFoundation
+import CoreAudio
 import CoreMedia
+import CTapInput
 import Foundation
 import NoteCore
 import os
@@ -68,6 +70,8 @@ final class SystemAudioTests: XCTestCase {
             eventContinuation.yield(event)
         }
 
+        func finishPCM() { chunkContinuation.finish() }
+
         func finishStreams() {
             chunkContinuation.finish()
             eventContinuation.finish()
@@ -95,6 +99,9 @@ final class SystemAudioTests: XCTestCase {
             var systemRequestGranted: Bool = true
             var startFailure: AudioFailure?
             var startError: (any Error)?
+            var startGate: AsyncStream<Void>?
+            var checkCount = 0
+            var requestCount = 0
             var sessionsByGeneration: [UInt64: FakeCaptureSession] = [:]
             var requestedFormats: [UInt64: STTPCMFormat] = [:]
             var retainCreatedObjects: Bool = true
@@ -125,27 +132,41 @@ final class SystemAudioTests: XCTestCase {
             lock.withLock { $0.startCallCount }
         }
 
+        var checkCount: Int { lock.withLock { $0.checkCount } }
+        var requestCount: Int { lock.withLock { $0.requestCount } }
+
         func checkSystemAudioPermission() async -> AudioPermissionCheckResult {
-            lock.withLock { $0.systemPermission }
+            lock.withLock {
+                $0.checkCount += 1
+                return $0.systemPermission
+            }
         }
 
         func requestSystemAudioPermission() async -> Bool {
-            lock.withLock { $0.systemRequestGranted }
+            lock.withLock {
+                $0.requestCount += 1
+                return $0.systemRequestGranted
+            }
         }
 
         func startCapture(
             generation: UInt64,
             targetFormat: STTPCMFormat
         ) async throws -> any SystemAudioCaptureSession {
-            let (failure, customError, retain) = lock.withLock {
+            let (failure, customError, retain, startGate) = lock.withLock {
                 $0.requestedFormats[generation] = targetFormat
-                return ($0.startFailure, $0.startError, $0.retainCreatedObjects)
+                return ($0.startFailure, $0.startError, $0.retainCreatedObjects, $0.startGate)
             }
             if let customError {
                 throw customError
             }
             if let failure {
                 throw failure
+            }
+            if let startGate {
+                await Task.detached {
+                    for await _ in startGate { break }
+                }.value
             }
             let session = FakeCaptureSession()
             lock.withLock {
@@ -654,6 +675,316 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(sttSession.cancelCount, 1)
     }
 
+    func testCoreAudioStartupSelectsPrimaryOrFallbackWithProviderFormat() async throws {
+        for useCompatibility in [false, true] {
+            let tap = MockCaptureBackend {
+                $0.systemPermission = .checkedAtStart
+                if useCompatibility { $0.startError = CaptureStartupError.unsupportedTapAPI }
+            }
+            let screen = MockCaptureBackend {
+                $0.systemPermission = useCompatibility ? .needsPrompt : .granted
+            }
+            let provider = MockSTTProvider(id: .apple)
+            let service = SystemAudioService(
+                captureBackend: tap, screenCaptureFallback: screen, requestCompatibilityConsent: { true }, provider: provider
+            )
+            let stream = await service.start(generation: 1)
+            let reader = BoundedStreamReader(stream)
+
+            let checking = try await reader.next(description: "checking")
+            XCTAssertEqual(checking, .status(.checking))
+            let tapPermission = try await reader.next(description: "tap authorization")
+            XCTAssertEqual(tapPermission, .status(.needsPermission(.systemAudio)))
+            if useCompatibility {
+                let fallbackPermission = try await reader.next(description: "fallback authorization")
+                XCTAssertEqual(fallbackPermission, .status(.needsPermission(.screenCaptureFallback)))
+            }
+            let selectedProvider = try await reader.next(description: "selected provider")
+            XCTAssertEqual(selectedProvider, .providerSelected(.apple, fallbackReason: nil))
+            let listening = try await reader.next(description: "listening with selected backend")
+            XCTAssertEqual(listening, .status(
+                useCompatibility ? .listeningWithScreenCaptureFallback : .listeningWithCoreAudio
+            ))
+            let format = try XCTUnwrap(provider.session(for: 1)).requiredPCMFormat
+            XCTAssertEqual(tap.requestedFormat(for: 1), format)
+            XCTAssertEqual(screen.requestedFormat(for: 1), useCompatibility ? format : nil)
+            XCTAssertEqual(screen.checkCount, useCompatibility ? 1 : 0)
+            XCTAssertEqual(screen.requestCount, useCompatibility ? 1 : 0)
+            try await stopService(service, generation: 2)
+        }
+    }
+
+    func testCaptureStartupReportsPermissionForTheBackendThatDeniedIt() async throws {
+        for permission: AudioPermission in [.systemAudio, .screenCaptureFallback] {
+            let tap = MockCaptureBackend {
+                $0.systemPermission = .checkedAtStart
+                if permission == .systemAudio {
+                    $0.startFailure = .denied(.systemAudio)
+                } else {
+                    $0.startError = CaptureStartupError.unsupportedTapAPI
+                }
+            }
+            let screen = MockCaptureBackend { $0.startFailure = .denied(.screenCaptureFallback) }
+            let service = SystemAudioService(
+                captureBackend: tap, screenCaptureFallback: screen,
+                requestCompatibilityConsent: { true }, provider: MockSTTProvider(id: .apple)
+            )
+            let stream = await service.start(generation: 1)
+            let events = try await collectAllEvents(from: stream)
+            var expected: [AudioEvent] = [.status(.checking), .status(.needsPermission(.systemAudio))]
+            if permission == .screenCaptureFallback {
+                expected.append(.status(.needsPermission(.screenCaptureFallback)))
+            }
+            expected.append(.status(.failed(.denied(permission))))
+            XCTAssertEqual(events, expected)
+            XCTAssertEqual(screen.requestedFormat(for: 1) != nil, permission == .screenCaptureFallback)
+        }
+    }
+
+    func testCompatibilityDeclineAndTechnicalTapErrorsNeverTouchScreenCapture() async throws {
+        for unsupported in [false, true] {
+            let tap = MockCaptureBackend {
+                $0.systemPermission = .checkedAtStart
+                if unsupported {
+                    $0.startError = CaptureStartupError.unsupportedTapAPI
+                } else {
+                    $0.startFailure = .capture
+                }
+            }
+            let screen = MockCaptureBackend()
+            let offerCount = OSAllocatedUnfairLock(initialState: 0)
+            let provider = MockSTTProvider(id: .apple)
+            let service = SystemAudioService(
+                captureBackend: tap, screenCaptureFallback: screen,
+                requestCompatibilityConsent: {
+                    offerCount.withLock { $0 += 1 }
+                    return false
+                },
+                provider: provider
+            )
+            let stream = await service.start(generation: 1)
+            let events = try await collectAllEvents(from: stream)
+            XCTAssertEqual(events, [
+                .status(.checking), .status(.needsPermission(.systemAudio)),
+                .status(unsupported ? .stopped : .failed(.capture)),
+            ])
+            XCTAssertEqual(offerCount.withLock { $0 }, unsupported ? 1 : 0)
+            XCTAssertEqual(screen.checkCount, 0)
+            XCTAssertEqual(screen.requestCount, 0)
+            XCTAssertNil(screen.requestedFormat(for: 1))
+            try await stopService(service, generation: 2)
+            XCTAssertEqual(provider.session(for: 1)?.cancelCount, 1)
+        }
+    }
+
+    func testStopDuringConsentRejectsLateAcceptanceBeforeScreenPreflight() async throws {
+        let tap = MockCaptureBackend {
+            $0.systemPermission = .checkedAtStart
+            $0.startError = CaptureStartupError.unsupportedTapAPI
+        }
+        let screen = MockCaptureBackend()
+        let (offered, reportOffer) = AsyncStream<Void>.makeStream()
+        let (decision, releaseDecision) = AsyncStream<Void>.makeStream()
+        let provider = MockSTTProvider(id: .apple)
+        let service = SystemAudioService(
+            captureBackend: tap, screenCaptureFallback: screen,
+            requestCompatibilityConsent: {
+                reportOffer.yield(())
+                await Task.detached {
+                    for await _ in decision { break }
+                }.value
+                return true
+            },
+            provider: provider
+        )
+        let events = await service.start(generation: 1)
+        let offerReader = BoundedStreamReader(offered)
+        _ = try await offerReader.next(description: "compatibility offered")
+        let stop = Task { await service.stop(generation: 2) }
+        let result = try await collectAllEvents(from: events)
+        XCTAssertEqual(result, [.status(.checking), .status(.needsPermission(.systemAudio)), .status(.stopped)])
+        releaseDecision.finish()
+        await stop.value
+        XCTAssertEqual(screen.checkCount, 0)
+        XCTAssertNil(screen.requestedFormat(for: 1))
+        XCTAssertEqual(provider.session(for: 1)?.cancelCount, 1)
+    }
+
+    func testKnownTapDenialSkipsProviderAndFallback() async throws {
+        let tap = MockCaptureBackend { $0.systemPermission = .denied }
+        let screen = MockCaptureBackend()
+        let provider = MockSTTProvider(id: .apple)
+        let service = SystemAudioService(
+            captureBackend: tap, screenCaptureFallback: screen,
+            requestCompatibilityConsent: { true }, provider: provider
+        )
+
+        let stream = await service.start(generation: 1)
+        let events = try await collectAllEvents(from: stream)
+        XCTAssertEqual(events, [
+            .status(.checking), .status(.needsPermission(.systemAudio)), .status(.failed(.denied(.systemAudio))),
+        ])
+        XCTAssertNil(provider.session(for: 1))
+        XCTAssertEqual(tap.requestCount, 0)
+        XCTAssertNil(tap.requestedFormat(for: 1))
+        XCTAssertEqual(screen.checkCount, 0)
+    }
+
+    func testLateCaptureSuccessStopsCaptureAndCancelsPreparedProviderOnce() async throws {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let tap = MockCaptureBackend { $0.startGate = gate }
+        let provider = MockSTTProvider(id: .apple)
+        let service = SystemAudioService(captureBackend: tap, provider: provider)
+        let stream = await service.start(generation: 1)
+        let reader = BoundedStreamReader(stream)
+        _ = try await reader.next(description: "checking")
+        let deadline = ContinuousClock.now + .seconds(1)
+        while tap.requestedFormat(for: 1) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertNotNil(tap.requestedFormat(for: 1))
+        let stop = Task { await service.stop(generation: 2) }
+        let status = try await reader.next(description: "stop before startup returns")
+        XCTAssertEqual(status, .status(.stopped))
+        release.finish()
+        await stop.value
+        XCTAssertEqual(tap.session(for: 1)?.stopCount, 1)
+        XCTAssertEqual(provider.session(for: 1)?.cancelCount, 1)
+    }
+
+    func testTapSetupPermissionStatusIsTechnicalButRecordingDenialIsTerminal() async throws {
+        var hal = CoreAudioTapHAL()
+        hal.readProperty = { _, _, _, _, _, _ in kAudioDevicePermissionsError }
+        let backend = LiveCoreAudioTapBackend(hal: hal)
+        let format = STTPCMFormat(sampleRate: 16_000, channelCount: 1, sampleFormat: .float32, isInterleaved: false)
+        do {
+            _ = try await backend.startCapture(generation: 1, targetFormat: format)
+            XCTFail("PID translation should fail")
+        } catch {
+            let failure = try XCTUnwrap(error as? NativeCaptureStartFailure)
+            XCTAssertEqual(failure.failure, .capture)
+            await failure.cleanup.value
+        }
+        XCTAssertEqual(CoreAudioTapHAL.recordingStartFailure(kAudioDevicePermissionsError), .denied(.systemAudio))
+        XCTAssertEqual(CoreAudioTapHAL.recordingStartFailure(kAudioHardwareUnsupportedOperationError), .capture)
+        XCTAssertNil(CoreAudioTapHAL.recordingStartFailure(noErr))
+        let canRestart = await backend.canStartNewCapture()
+        XCTAssertTrue(canRestart)
+    }
+
+    func testTapRollbackDestroysOnlyAcquiredHandlesAndBlocksOnUnsafeCleanup() async throws {
+        let target = STTPCMFormat(sampleRate: 16_000, channelCount: 1, sampleFormat: .float32, isInterleaved: false)
+        for cleanupFails in [false, true] {
+            let trace = OSAllocatedUnfairLock(initialState: [String]())
+            var hal = CoreAudioTapHAL()
+            hal.readProperty = { _, address, _, _, _, data in
+                switch address.pointee.mSelector {
+                case kAudioHardwarePropertyTranslatePIDToProcessObject:
+                    data.assumingMemoryBound(to: AudioObjectID.self).pointee = 10
+                    return noErr
+                case kAudioTapPropertyUID:
+                    data.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee =
+                        Unmanaged.passRetained("synthetic-tap" as CFString)
+                    return noErr
+                default:
+                    trace.withLock { $0.append("format") }
+                    return kAudioHardwareUnspecifiedError
+                }
+            }
+            hal.createTap = { _, id in
+                id.pointee = 20
+                trace.withLock { $0.append("create tap") }
+                return noErr
+            }
+            hal.createAggregate = { _, id in
+                id.pointee = 30
+                trace.withLock { $0.append("create aggregate") }
+                return noErr
+            }
+            hal.destroyAggregate = { id in
+                XCTAssertEqual(id, 30)
+                trace.withLock { $0.append("destroy aggregate") }
+                return cleanupFails ? kAudioHardwareUnspecifiedError : noErr
+            }
+            hal.destroyTap = { id in
+                XCTAssertEqual(id, 20)
+                trace.withLock { $0.append("destroy tap") }
+                return noErr
+            }
+            let tap = LiveCoreAudioTapBackend(hal: hal)
+            for generation: UInt64 in [1, 2] {
+                do {
+                    _ = try await tap.startCapture(generation: generation, targetFormat: target)
+                    XCTFail("Expected synthetic setup failure")
+                } catch let failure as NativeCaptureStartFailure {
+                    XCTAssertEqual(failure.failure, .capture)
+                    await failure.cleanup.value
+                } catch {
+                    XCTAssertTrue(cleanupFails && generation == 2)
+                    XCTAssertEqual(error as? AudioFailure, .capture)
+                }
+            }
+            let canRestart = await tap.canStartNewCapture()
+            XCTAssertEqual(canRestart, !cleanupFails)
+            let attempt = ["create tap", "create aggregate", "format", "destroy aggregate"]
+            let successfulRollback = attempt + ["destroy tap"]
+            XCTAssertEqual(trace.withLock { $0 }, cleanupFails ? attempt : successfulRollback + successfulRollback)
+        }
+    }
+
+    func testTapRingCopiesBorrowedInputAndLatchesOverflow() throws {
+        let ring = try XCTUnwrap(TapInputRing(maximumFrames: 16, planeCount: 1, channelsPerPlane: 1, bytesPerFrame: 4))
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        var sample: Float = 0.25
+        var time = AudioTimeStamp()
+        time.mSampleTime = 123
+        ring.arm()
+        withUnsafeMutablePointer(to: &sample) { source in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: 4, mData: source)
+            )
+            for _ in 0...TapInputRing.capacity {
+                _ = TapInputIOProc(1, nil, &list, &time, nil, nil, UnsafeMutableRawPointer(ring.context))
+            }
+            source.pointee = 0
+        }
+        XCTAssertEqual(ring.failure, .discontinuity)
+        let (owned, copiedTime) = try XCTUnwrap(ring.read(format: format))
+        XCTAssertEqual(owned.floatChannelData?[0][0], 0.25)
+        XCTAssertEqual(copiedTime.mSampleTime, 123)
+        XCTAssertEqual(owned.frameLength, 1)
+    }
+
+    func testSilenceTriggersPlaybackGuidanceAndClearsOnActivity() async throws {
+        let tap = MockCaptureBackend { $0.systemPermission = .checkedAtStart }
+        let service = SystemAudioService(captureBackend: tap, provider: MockSTTProvider(id: .apple))
+        let stream = await service.start(generation: 1)
+        let reader = BoundedStreamReader(stream)
+        for _ in 0..<4 { _ = try await reader.next(description: "startup") }
+        let capture = try XCTUnwrap(tap.session(for: 1))
+        let now = ContinuousClock.now
+        capture.sendEvent(.activity(range: .zero ..< .seconds(8), isSpeechActive: false, observedAt: now))
+        let quiet = try await reader.next(description: "quiet playback")
+        XCTAssertEqual(quiet, .playbackQuiet(true))
+        capture.sendEvent(.activity(range: .seconds(8) ..< .seconds(9), isSpeechActive: true, observedAt: now))
+        let resumed = try await reader.next(description: "playback resumed")
+        XCTAssertEqual(resumed, .playbackQuiet(false))
+        try await stopService(service, generation: 2)
+    }
+
+    func testInputStartupTimeoutReportsCapture() async throws {
+        let format = STTPCMFormat(sampleRate: 16_000, channelCount: 1, sampleFormat: .float32, isInterleaved: false)
+        let bridge = AudioInputBridge(generation: 1, targetFormat: format)
+        defer { bridge.close() }
+        do {
+            try await bridge.waitForInput(timeout: .zero)
+            XCTFail("Expected a timeout without input")
+        } catch {
+            XCTAssertEqual(error as? AudioFailure, .capture)
+        }
+    }
+
     func testSystemAudioPermissionDeniedEmitsNeedsPermissionThenFailedAndFinishes() async throws {
         let capture = MockCaptureBackend {
             $0.systemPermission = .needsPrompt
@@ -923,6 +1254,22 @@ final class SystemAudioTests: XCTestCase {
         try await stopService(service, generation: 2)
     }
 
+    func testPCMOnlyCompletionIsTerminal() async throws {
+        let capture = MockCaptureBackend()
+        let service = SystemAudioService(captureBackend: capture, provider: MockSTTProvider(id: .apple))
+        let stream = await service.start(generation: 1)
+        let reader = BoundedStreamReader(stream)
+        _ = try await reader.next(description: "checking")
+        _ = try await reader.next(description: "provider")
+        _ = try await reader.next(description: "listening")
+        let session = try XCTUnwrap(capture.session(for: 1))
+        session.finishPCM()
+        let failure = try await reader.next(description: "PCM completion failure")
+        XCTAssertEqual(failure, .status(.failed(.capture)))
+        try await stopService(service, generation: 2)
+        XCTAssertEqual(session.stopCount, 1)
+    }
+
     func testUnexpectedStreamEndReportsCaptureFailureAndAllowsFreshRetry() async throws {
         let capture = MockCaptureBackend()
         let provider = MockSTTProvider(id: .apple)
@@ -1048,7 +1395,7 @@ final class SystemAudioTests: XCTestCase {
         let d4 = try await reader.next(description: "stream end")
         XCTAssertNil(d4)
         try await stopService(service, generation: 2)
-        XCTAssertGreaterThanOrEqual(session.stopCount, 1)
+        XCTAssertEqual(session.stopCount, 1)
     }
 
     func testGenerationFencingRejectsStaleStartAndStaleStopAndDropsLateCallbacks() async throws {
@@ -1142,6 +1489,8 @@ final class SystemAudioTests: XCTestCase {
         let session = try XCTUnwrap(capture.session(for: 1))
         session.sendEvent(.failure(.denied(.systemAudio)))
 
+        let guidance = try await reader.next(description: "revocation guidance")
+        XCTAssertEqual(guidance, .status(.needsPermission(.systemAudio)))
         let p3 = try await reader.next(description: "failed(.denied)")
         XCTAssertEqual(p3, .status(.failed(.denied(.systemAudio))))
         let p4 = try await reader.next(description: "stream end")
@@ -1312,10 +1661,16 @@ final class SystemAudioTests: XCTestCase {
     }
 
     func testActionableGuidanceMetadata() {
-        XCTAssertNotNil(AudioPermission.systemAudio.settingsURL)
+        XCTAssertEqual(AudioPermission.systemAudio.settingsURL?.query, "Privacy_AudioCapture")
+        XCTAssertEqual(AudioPermission.screenCaptureFallback.settingsURL?.query, "Privacy_ScreenCapture")
         XCTAssertNotNil(AudioPermission.speech.settingsURL)
         XCTAssertTrue(AudioPermission.systemAudio.prePromptExplanation.contains("never uses your microphone"))
         XCTAssertNotNil(AudioStatus.failed(.denied(.systemAudio)).recoveryGuidance)
+        for permission: AudioPermission in [.systemAudio, .screenCaptureFallback, .speech] {
+            let status = DisplayProjection.formatAudioStatus(.failed(.denied(permission)))
+            XCTAssertEqual(OverlayView.permissionSettingsURL(for: status), permission.settingsURL)
+            XCTAssertEqual(OverlayView.audioRecoveryGuidance(for: status), permission.denialRecoveryGuidance)
+        }
         XCTAssertNotNil(AudioStatus.failed(.assets).recoveryGuidance)
         XCTAssertNotNil(AudioStatus.failed(.capture).recoveryGuidance)
         XCTAssertEqual(AudioStatus.downloading(fraction: 0.5).userFacingSummary, "Downloading Japanese speech model (50%)")
@@ -1426,6 +1781,8 @@ final class SystemAudioTests: XCTestCase {
         weak var weakCapture2 = capture.session(for: 2)
 
         capture.session(for: 2)?.sendEvent(.failure(.denied(.systemAudio)))
+        let guidance = try await reader2.next(description: "gen2 revocation guidance")
+        XCTAssertEqual(guidance, .status(.needsPermission(.systemAudio)))
         let revokedEvent = try await reader2.next(description: "gen2 revoked")
         XCTAssertEqual(revokedEvent, .status(.failed(.denied(.systemAudio))))
         let revokedEnd = try await reader2.next(description: "gen2 revoked end")

@@ -24,6 +24,8 @@
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>InterviewNoteHelper uses system audio playback from Zoom and other apps to transcribe interview questions on this Mac. Audio is never saved or sent off this Mac.</string>
 	<key>LSUIElement</key>
 	<false/>
 </dict>

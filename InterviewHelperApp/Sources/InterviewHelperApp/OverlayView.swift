@@ -75,6 +75,12 @@ struct OverlayView: View {
             return nil
         }
         let lower = raw.lowercased()
+        if lower.contains("screencapturekit fallback permission denied") {
+            return AudioPermission.screenCaptureFallback.denialRecoveryGuidance
+        }
+        if lower.contains("starting screencapturekit fallback") {
+            return AudioPermission.screenCaptureFallback.prePromptExplanation
+        }
         if lower.contains("system audio permission denied") {
             return AudioPermission.systemAudio.denialRecoveryGuidance
         }
@@ -114,6 +120,12 @@ struct OverlayView: View {
             return nil
         }
         let lower = raw.lowercased()
+        if lower.contains("screencapturekit fallback permission denied") {
+            return AudioPermission.screenCaptureFallback.settingsURL
+        }
+        if lower.contains("starting screencapturekit fallback") {
+            return AudioPermission.screenCaptureFallback.settingsURL
+        }
         if lower.contains("system audio permission denied") || lower.contains("system audio access needed") {
             return AudioPermission.systemAudio.settingsURL
         }

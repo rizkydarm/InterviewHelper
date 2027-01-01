@@ -197,6 +197,49 @@ final class OverlayCoordinator: OverlaySurface {
         send(.start)
     }
 
+    static func confirmScreenCaptureCompatibility() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Use ScreenCaptureKit for this interview?"
+        alert.informativeText = AudioPermission.screenCaptureFallback.prePromptExplanation
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Use ScreenCaptureKit")
+
+        let parent: NSWindow
+        let ownsParent: Bool
+        if let window = NSApp.mainWindow, window.isVisible, window.attachedSheet == nil {
+            parent = window
+            ownsParent = false
+        } else {
+            parent = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            parent.isReleasedWhenClosed = false
+            parent.title = "InterviewNoteHelper"
+            parent.center()
+            ownsParent = true
+        }
+        let sheet = alert.window
+        NSApp.activate(ignoringOtherApps: true)
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return false }
+            parent.makeKeyAndOrderFront(nil)
+            return await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: parent) { response in
+                    if ownsParent { parent.orderOut(nil) }
+                    continuation.resume(returning: response == .alertSecondButtonReturn)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if parent.attachedSheet === sheet {
+                    parent.endSheet(sheet, returnCode: .cancel)
+                }
+            }
+        }
+    }
+
     func openPermissionSettings() {
         guard let url = permissionRecoveryURL else {
             return
