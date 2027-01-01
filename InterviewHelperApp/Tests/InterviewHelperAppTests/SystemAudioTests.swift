@@ -606,11 +606,12 @@ final class SystemAudioTests: XCTestCase {
         let v1 = TranscriptSegment(text: "月面図書館では", range: Duration.zero..<Duration.seconds(1))
         sttSession.send(STTTranscriptEvent(generation: 1, segmentID: 1, range: v1.range, text: v1.text, isFinal: false))
         sttSession.send(STTTranscriptEvent(generation: 1, segmentID: 1, range: v1.range, text: v1.text, isFinal: false))
+        let ev1 = try await reader.next(description: "volatile v1")
+        XCTAssertEqual(ev1, .volatile(v1))
+
         let v2 = TranscriptSegment(text: "月面図書館ではどんな工夫を", range: Duration.zero..<Duration.milliseconds(1500))
         sttSession.send(STTTranscriptEvent(generation: 1, segmentID: 1, range: v2.range, text: v2.text, isFinal: false))
 
-        let ev1 = try await reader.next(description: "volatile v1")
-        XCTAssertEqual(ev1, .volatile(v1))
         let ev2 = try await reader.next(description: "volatile v2")
         XCTAssertEqual(ev2, .volatile(v2))
 

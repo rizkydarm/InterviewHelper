@@ -13,6 +13,7 @@ final class STTContractsTests: XCTestCase {
         private var isFinished = false
         private var isCancelled = false
         private var appendedChunks: [STTPCMChunk] = []
+        private let firstAppendDelay: Duration
         private let onChunk: @Sendable (STTPCMChunk, Int) -> [STTTranscriptEvent]
         private let onFinish: @Sendable () -> [STTTranscriptEvent]
 
@@ -20,12 +21,14 @@ final class STTContractsTests: XCTestCase {
             providerID: STTProviderID = .tinyASR,
             generation: UInt64,
             requiredPCMFormat: STTPCMFormat = .tinyASR16kMonoFloat32,
+            firstAppendDelay: Duration = .zero,
             onChunk: @escaping @Sendable (STTPCMChunk, Int) -> [STTTranscriptEvent] = { _, _ in [] },
             onFinish: @escaping @Sendable () -> [STTTranscriptEvent] = { [] }
         ) {
             self.providerID = providerID
             self.generation = generation
             self.requiredPCMFormat = requiredPCMFormat
+            self.firstAppendDelay = firstAppendDelay
             self.onChunk = onChunk
             self.onFinish = onFinish
             let (stream, cont) = AsyncThrowingStream.makeStream(of: STTTranscriptEvent.self)
@@ -40,6 +43,9 @@ final class STTContractsTests: XCTestCase {
             }
             guard chunk.format == requiredPCMFormat, chunk.hasValidByteCount else {
                 throw STTProviderError.invalidAudioFormat
+            }
+            if appendedChunks.isEmpty, firstAppendDelay > .zero {
+                try await Task.sleep(for: firstAppendDelay)
             }
             appendedChunks.append(chunk)
             let emitted = onChunk(chunk, appendedChunks.count)
@@ -250,6 +256,54 @@ final class STTContractsTests: XCTestCase {
         XCTAssertEqual(result.finals[0].text, "志望動機を教えてください。")
         XCTAssertEqual(result.detectedQuestions.count, 1)
         XCTAssertEqual(result.detectedQuestions[0].segment.text, "志望動機を教えてください。")
+    }
+
+    func testReplayHarnessPreservesCaptureAnchorsDuringSlowAppend() async throws {
+        let origin = ContinuousClock().now
+        let chunks = [
+            STTPCMChunk.float32Mono(
+                generation: 1,
+                samples: [Float](repeating: 0.2, count: 1_600),
+                streamTime: .zero,
+                monotonicAnchor: origin
+            ),
+            STTPCMChunk.float32Mono(
+                generation: 1,
+                samples: [Float](repeating: 0.2, count: 1_600),
+                streamTime: .milliseconds(100),
+                monotonicAnchor: origin + .milliseconds(100)
+            ),
+            STTPCMChunk.float32Mono(
+                generation: 1,
+                samples: [Float](repeating: 0, count: 8_000),
+                streamTime: .milliseconds(200),
+                monotonicAnchor: origin + .milliseconds(700)
+            ),
+        ]
+        let session = FakeSTTSession(
+            generation: 1,
+            firstAppendDelay: .milliseconds(1200),
+            onChunk: { chunk, index in
+                guard index == 2 else { return [] }
+                return [
+                    STTTranscriptEvent(
+                        generation: chunk.generation,
+                        segmentID: 1,
+                        range: .zero..<Duration.milliseconds(200),
+                        text: "月面図書館ではどんな工夫をしましたか？",
+                        isFinal: true
+                    ),
+                ]
+            }
+        )
+
+        let result = try await withTimeout(description: "replay with a slow first append") {
+            try await STTReplayHarness.replay(chunks: chunks, through: session)
+        }
+
+        XCTAssertEqual(result.detectedQuestions.count, 1)
+        let question = try XCTUnwrap(result.detectedQuestions.first)
+        XCTAssertGreaterThanOrEqual(question.speechEnd.duration(to: question.detectedEnd), .milliseconds(1100))
     }
 
     func testStalledTranscriptConsumerCoalescesPreviewsAndDrainsBeforeTerminal() async throws {
