@@ -357,25 +357,36 @@ public enum STTReplayHarness {
         }
 
         do {
-            for chunk in chunks {
-                // Run the trace at its original cadence on the same clock as transcript delivery.
-                try await clock.sleep(until: start + firstAnchor.duration(to: chunk.monotonicAnchor))
-                let observedAt = clock.now
-                await detector.activity(
-                    chunk.streamRange,
-                    isSpeechActive: chunk.computeRMS() >= speechRMSThreshold,
-                    observedAt: observedAt
-                )
-                try await session.append(STTPCMChunk(
-                    generation: chunk.generation,
-                    format: chunk.format,
-                    frameCount: chunk.frameCount,
-                    streamTime: chunk.streamTime,
-                    duration: chunk.duration,
-                    monotonicAnchor: observedAt,
-                    data: chunk.data
-                ))
+            let (capturedChunks, capture) = AsyncStream.makeStream(of: STTPCMChunk.self)
+            async let captureTask: Void = {
+                defer { capture.finish() }
+                for chunk in chunks {
+                    // Keep capture on the fixture timeline while decoding drains the queued PCM.
+                    let observedAt = start + firstAnchor.duration(to: chunk.monotonicAnchor)
+                    try await clock.sleep(until: observedAt)
+                    await detector.activity(
+                        chunk.streamRange,
+                        isSpeechActive: chunk.computeRMS() >= speechRMSThreshold,
+                        observedAt: observedAt
+                    )
+                    capture.yield(STTPCMChunk(
+                        generation: chunk.generation,
+                        format: chunk.format,
+                        frameCount: chunk.frameCount,
+                        streamTime: chunk.streamTime,
+                        duration: chunk.duration,
+                        monotonicAnchor: observedAt,
+                        data: chunk.data
+                    ))
+                }
+            }()
+
+            for await chunk in capturedChunks {
+                try Task.checkCancellation()
+                try await session.append(chunk)
             }
+            try await captureTask
+            try Task.checkCancellation()
             try await session.finish()
             try await collector.value
             return await detector.result
