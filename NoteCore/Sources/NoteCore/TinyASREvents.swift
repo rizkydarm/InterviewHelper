@@ -257,7 +257,7 @@ public struct TinyASRTranscriptMapper: Sendable, Equatable {
     public private(set) var currentSegmentID: UInt64 = 1
     public private(set) var lastEOU: TinyASREndOfUtterance? = nil
 
-    private var finalizedSegmentIDs: Set<UInt64> = []
+    private var hasEmittedFinal = false
     private var lastCommittedEnd: Duration = .zero
 
     public init(generation: UInt64, streamTimeOffset: Duration = .zero) {
@@ -283,7 +283,7 @@ public struct TinyASRTranscriptMapper: Sendable, Equatable {
         self.streamTimeOffset = max(.zero, streamTimeOffset)
         self.currentSegmentID = 1
         self.lastEOU = nil
-        self.finalizedSegmentIDs.removeAll(keepingCapacity: false)
+        self.hasEmittedFinal = false
         self.lastCommittedEnd = self.streamTimeOffset
     }
 
@@ -317,11 +317,8 @@ public struct TinyASRTranscriptMapper: Sendable, Equatable {
                     continue
                 }
                 let segmentID = currentSegmentID
-                guard !finalizedSegmentIDs.contains(segmentID) else {
-                    continue
-                }
                 let range = makeStreamRelativeRange(for: words, enforceMonotonicCommitFloor: true)
-                finalizedSegmentIDs.insert(segmentID)
+                hasEmittedFinal = true
                 lastCommittedEnd = max(lastCommittedEnd, range.upperBound)
                 currentSegmentID &+= 1
                 output.append(
@@ -336,7 +333,7 @@ public struct TinyASRTranscriptMapper: Sendable, Equatable {
 
             case .replace(let words):
                 // Emitted only at finish when optional tinypar is active; never duplicate prior finals.
-                guard finalizedSegmentIDs.isEmpty else {
+                guard !hasEmittedFinal else {
                     continue
                 }
                 let text = TinyASRWord.joinText(words)
@@ -345,7 +342,7 @@ public struct TinyASRTranscriptMapper: Sendable, Equatable {
                 }
                 let segmentID = currentSegmentID
                 let range = makeStreamRelativeRange(for: words, enforceMonotonicCommitFloor: true)
-                finalizedSegmentIDs.insert(segmentID)
+                hasEmittedFinal = true
                 lastCommittedEnd = max(lastCommittedEnd, range.upperBound)
                 currentSegmentID &+= 1
                 output.append(
@@ -359,6 +356,9 @@ public struct TinyASRTranscriptMapper: Sendable, Equatable {
                 )
 
             case .eou(let at, let probability):
+                // The pinned decoder uses EOU internally to decide when to freeze words.
+                // A score alone emits no text and can be followed by another score.
+                // Commits also occur at sentence/cap cuts or finish, independent of EOU.
                 let anchoredAt = streamTimeOffset + Self.duration(fromSeconds: at)
                 lastEOU = TinyASREndOfUtterance(at: anchoredAt, probability: probability)
             }

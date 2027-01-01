@@ -126,7 +126,7 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
     private struct LifecycleState {
         var phase: LifecyclePhase = .active
         var queuedChunks: Int = 0
-        var eventContinuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation?
+        var eventContinuation: BoundedTranscriptQueue<STTTranscriptEvent>?
     }
 
     /// Confined strictly to `workerQueue`.
@@ -134,7 +134,7 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
         var models: (any TinyASRNativeModels)?
         var session: (any TinyASRNativeSession)?
         var mapper: TinyASRTranscriptMapper
-        var hasAnchoredOrigin: Bool = false
+        var nextStreamTime: Duration?
 
         init(
             generation: UInt64,
@@ -180,11 +180,8 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
         self.configuration = configuration
         self.workerState = workerState
 
-        let (stream, continuation) = AsyncThrowingStream.makeStream(
-            of: STTTranscriptEvent.self,
-            bufferingPolicy: .unbounded
-        )
-        self.events = stream
+        let continuation = BoundedTranscriptQueue<STTTranscriptEvent>()
+        self.events = continuation.events
         self.lifecycleLock = OSAllocatedUnfairLock(
             initialState: LifecycleState(
                 phase: .active,
@@ -322,12 +319,16 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
                     return
                 }
 
-                if !self.workerState.hasAnchoredOrigin {
-                    self.workerState.hasAnchoredOrigin = true
-                    self.workerState.mapper.advanceStreamTimeOffset(to: chunk.streamTime)
-                }
-
                 do {
+                    if let expected = self.workerState.nextStreamTime {
+                        let delta = chunk.streamTime - expected
+                        guard delta >= .microseconds(-1), delta <= .microseconds(1) else {
+                            throw STTProviderError.discontinuity
+                        }
+                    } else {
+                        self.workerState.mapper.advanceStreamTimeOffset(to: chunk.streamTime)
+                    }
+                    self.workerState.nextStreamTime = chunk.streamRange.upperBound
                     let jsonData = try nativeSession.push(samples: samples)
                     guard self.shouldContinueDecoding else {
                         continuation.resume(returning: ())
@@ -401,7 +402,7 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
     }
 
     func cancel() async {
-        let eventContinuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lifecycleLock.withLock { state in
+        let eventContinuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lifecycleLock.withLock { state in
             guard state.phase != .closed else {
                 return nil
             }
@@ -433,17 +434,19 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
     }
 
     private func yieldEvent(_ event: STTTranscriptEvent) {
-        let continuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lifecycleLock.withLock { state in
+        let continuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lifecycleLock.withLock { state in
             guard state.phase == .active || state.phase == .finishing else {
                 return nil
             }
             return state.eventContinuation
         }
-        continuation?.yield(event)
+        if continuation?.yield(event, previewID: event.isFinal ? nil : event.segmentID) == false {
+            continuation?.finish(throwing: STTProviderError.discontinuity)
+        }
     }
 
     private func terminateEvents(throwing error: (any Error)?) {
-        let continuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lifecycleLock.withLock { state in
+        let continuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lifecycleLock.withLock { state in
             state.phase = .closed
             let cont = state.eventContinuation
             state.eventContinuation = nil
@@ -457,7 +460,7 @@ final class TinyASRSTTSession: STTSession, @unchecked Sendable {
     }
 
     private func failAndClose(throwing error: any Error) async {
-        let continuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lifecycleLock.withLock { state in
+        let continuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lifecycleLock.withLock { state in
             guard state.phase != .closed else {
                 return nil
             }

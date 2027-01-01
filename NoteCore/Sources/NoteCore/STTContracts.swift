@@ -243,6 +243,7 @@ public enum STTProviderError: Error, Sendable, Equatable {
     case assetsInvalid(reason: String)
     case initializationFailed(reason: String)
     case runtimeFailure(reason: String)
+    case discontinuity
     case invalidAudioFormat
     case generationMismatch(expected: UInt64, actual: UInt64)
 }
@@ -345,84 +346,92 @@ public enum STTReplayHarness {
         detectorConfiguration: QuestionDetector.Configuration = QuestionDetector.Configuration(),
         speechRMSThreshold: Float = 0.008
     ) async throws -> STTReplayResult {
-        var partials: [STTTranscriptEvent] = []
-        var finals: [STTTranscriptEvent] = []
-        var detectedQuestions: [DetectedQuestion] = []
-        var detector = QuestionDetector(configuration: detectorConfiguration)
-        var lastActivityInstant = chunks.first?.monotonicAnchor ?? ContinuousClock().now
-
-        let collectorTask = Task<[STTTranscriptEvent], Error> {
-            var collected: [STTTranscriptEvent] = []
+        let clock = ContinuousClock()
+        let start = clock.now
+        let firstAnchor = chunks.first?.monotonicAnchor ?? start
+        let detector = ReplayDetector(generation: session.generation, configuration: detectorConfiguration)
+        let collector = Task {
             for try await event in session.events {
-                collected.append(event)
+                await detector.transcript(event)
             }
-            return collected
         }
 
         do {
             for chunk in chunks {
-                let rms = chunk.computeRMS()
-                let isSpeechActive = rms >= speechRMSThreshold
-                lastActivityInstant = chunk.monotonicAnchor
-                let range = chunk.streamRange
-                if range.upperBound > range.lowerBound {
-                    _ = detector.ingestAudioActivityBatch(
-                        range: range,
-                        isSpeechActive: isSpeechActive,
-                        observedAt: chunk.monotonicAnchor,
-                        detectedAt: chunk.monotonicAnchor
-                    )
-                }
-                try await session.append(chunk)
+                // Run the trace at its original cadence on the same clock as transcript delivery.
+                try await clock.sleep(until: start + firstAnchor.duration(to: chunk.monotonicAnchor))
+                let observedAt = clock.now
+                await detector.activity(
+                    chunk.streamRange,
+                    isSpeechActive: chunk.computeRMS() >= speechRMSThreshold,
+                    observedAt: observedAt
+                )
+                try await session.append(STTPCMChunk(
+                    generation: chunk.generation,
+                    format: chunk.format,
+                    frameCount: chunk.frameCount,
+                    streamTime: chunk.streamTime,
+                    duration: chunk.duration,
+                    monotonicAnchor: observedAt,
+                    data: chunk.data
+                ))
             }
             try await session.finish()
+            try await collector.value
+            return await detector.result
         } catch {
+            collector.cancel()
             await session.cancel()
-            collectorTask.cancel()
             throw error
         }
+    }
 
-        let allEvents = try await collectorTask.value
+    actor ReplayDetector {
+        let generation: UInt64
+        var detector: QuestionDetector
+        var partials: [STTTranscriptEvent] = []
+        var finals: [STTTranscriptEvent] = []
+        var questions: [DetectedQuestion] = []
         var seenFinalSegments: Set<UInt64> = []
-        for event in allEvents {
-            guard event.generation == session.generation else {
-                continue
-            }
-            if event.isFinal {
-                guard seenFinalSegments.insert(event.segmentID).inserted else {
-                    continue
-                }
-                finals.append(event)
-                let outcome = detector.ingestFinalOutcome(
-                    event.transcriptSegment,
-                    at: lastActivityInstant
-                )
-                if let question = outcome.detectedQuestion {
-                    detectedQuestions.append(question)
-                }
-            } else {
+
+        init(generation: UInt64, configuration: QuestionDetector.Configuration) {
+            self.generation = generation
+            detector = QuestionDetector(configuration: configuration)
+        }
+
+        var result: STTReplayResult {
+            STTReplayResult(partials: partials, finals: finals, detectedQuestions: questions)
+        }
+
+        func activity(
+            _ range: Range<Duration>,
+            isSpeechActive: Bool,
+            observedAt: ContinuousClock.Instant,
+            detectedAt: ContinuousClock.Instant? = nil
+        ) {
+            guard !range.isEmpty else { return }
+            questions += detector.ingestAudioActivityBatch(
+                range: range,
+                isSpeechActive: isSpeechActive,
+                observedAt: observedAt,
+                detectedAt: detectedAt ?? ContinuousClock().now
+            )
+        }
+
+        func transcript(_ event: STTTranscriptEvent, at: ContinuousClock.Instant? = nil) {
+            guard event.generation == generation else { return }
+            guard event.isFinal else {
                 partials.append(event)
+                return
+            }
+            guard seenFinalSegments.insert(event.segmentID).inserted else { return }
+            finals.append(event)
+            if let question = detector.ingestFinalOutcome(
+                event.transcriptSegment,
+                at: at ?? ContinuousClock().now
+            ).detectedQuestion {
+                questions.append(question)
             }
         }
-
-        // Re-evaluate trailing silence observed after the final segment in chronological order.
-        if let lastChunk = chunks.last {
-            let tailRange = lastChunk.streamRange
-            if tailRange.upperBound > tailRange.lowerBound {
-                let trailing = detector.ingestAudioActivityBatch(
-                    range: tailRange,
-                    isSpeechActive: lastChunk.computeRMS() >= speechRMSThreshold,
-                    observedAt: lastChunk.monotonicAnchor,
-                    detectedAt: lastChunk.monotonicAnchor
-                )
-                detectedQuestions.append(contentsOf: trailing)
-            }
-        }
-
-        return STTReplayResult(
-            partials: partials,
-            finals: finals,
-            detectedQuestions: detectedQuestions
-        )
     }
 }

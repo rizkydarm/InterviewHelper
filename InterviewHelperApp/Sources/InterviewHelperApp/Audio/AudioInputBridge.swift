@@ -13,8 +13,6 @@ enum AudioBridgeEvent: Sendable, Equatable {
 struct AudioInputBridgeConfiguration: Sendable, Equatable {
     /// Maximum PCM chunks queued before signaling `.discontinuity` overflow.
     let maxBufferedInputs: Int
-    /// Maximum forward PTS gap tolerated before signaling `.discontinuity`.
-    let maxForwardGapSeconds: Double
     /// Small backward PTS jitter tolerance before signaling `.discontinuity`.
     let maxBackwardToleranceSeconds: Double
     /// Linear PCM RMS threshold separating active speech signal from silence (~ -42 dBFS).
@@ -22,12 +20,10 @@ struct AudioInputBridgeConfiguration: Sendable, Equatable {
 
     init(
         maxBufferedInputs: Int = 64,
-        maxForwardGapSeconds: Double = 1.5,
         maxBackwardToleranceSeconds: Double = 0.05,
         speechRMSThreshold: Float = 0.008
     ) {
         self.maxBufferedInputs = max(1, maxBufferedInputs)
-        self.maxForwardGapSeconds = max(0.05, maxForwardGapSeconds)
         self.maxBackwardToleranceSeconds = max(0.0, maxBackwardToleranceSeconds)
         self.speechRMSThreshold = max(0.0, speechRMSThreshold)
     }
@@ -480,7 +476,7 @@ final class AudioInputBridge: @unchecked Sendable {
         if let expected = expectedNextPTS {
             let delta = CMTimeSubtract(presentationTime, expected).seconds
             if delta < -configuration.maxBackwardToleranceSeconds
-                || delta > configuration.maxForwardGapSeconds
+                || delta > 1 / ownedBuffer.format.sampleRate
             {
                 failAndClose(.discontinuity)
                 return

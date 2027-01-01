@@ -70,76 +70,54 @@ final class CaptureSessionStopRelay<Target: AnyObject & Sendable>: @unchecked Se
 // MARK: - SystemAudioService Actor
 
 actor SystemAudioService: InterviewAudioService {
-    /// Ordered, finish-once event sink for a single interview generation.
-    ///
-    /// Concurrency invariant (`@unchecked Sendable`):
-    /// - All mutable state (`isFinished`, `lastStatus`, `continuation`) is exclusively
-    ///   accessed under `lock`.
+    /// Serializes status progress callbacks with generation events and terminal delivery.
     private final class GenerationEventSink: @unchecked Sendable {
         private struct State {
-            var isFinished: Bool = false
+            var isFinished = false
             var lastStatus: AudioStatus?
-            var continuation: AsyncStream<AudioEvent>.Continuation?
         }
 
-        let generation: UInt64
-        private let lock: OSAllocatedUnfairLock<State>
+        let queue = BoundedTranscriptQueue<AudioEvent>()
+        private let lock = OSAllocatedUnfairLock(initialState: State())
+        private let onOverflow: @Sendable () -> Void
 
-        init(generation: UInt64, continuation: AsyncStream<AudioEvent>.Continuation) {
-            self.generation = generation
-            self.lock = OSAllocatedUnfairLock(
-                initialState: State(
-                    isFinished: false,
-                    lastStatus: nil,
-                    continuation: continuation
-                )
-            )
-        }
-
-        var isFinished: Bool {
-            lock.withLock { $0.isFinished }
+        init(onOverflow: @escaping @Sendable () -> Void) {
+            self.onOverflow = onOverflow
         }
 
         func emitStatus(_ status: AudioStatus) {
-            let continuation: AsyncStream<AudioEvent>.Continuation? = lock.withLock { state in
-                guard !state.isFinished else { return nil }
-                guard state.lastStatus != status else { return nil }
+            lock.withLock { state in
+                guard state.lastStatus != status else { return }
                 state.lastStatus = status
-                return state.continuation
+                emit(.status(status), previewID: nil, state: &state)
             }
-            continuation?.yield(.status(status))
         }
 
-        func emitEvent(_ event: AudioEvent) {
-            let continuation: AsyncStream<AudioEvent>.Continuation? = lock.withLock { state in
-                guard !state.isFinished else { return nil }
-                return state.continuation
+        func emitEvent(_ event: AudioEvent, previewID: UInt64? = nil) {
+            lock.withLock { emit(event, previewID: previewID, state: &$0) }
+        }
+
+        private func emit(_ event: AudioEvent, previewID: UInt64?, state: inout State) {
+            guard !state.isFinished else { return }
+            if !queue.yield(event, previewID: previewID) {
+                finish(.failed(.discontinuity), state: &state)
+                onOverflow()
             }
-            continuation?.yield(event)
         }
 
         func finish(withTerminalStatus status: AudioStatus?) {
-            let result: (AsyncStream<AudioEvent>.Continuation?, AudioStatus?) = lock.withLock { state in
-                guard !state.isFinished else {
-                    return (nil, nil)
-                }
-                state.isFinished = true
-                let cont = state.continuation
-                state.continuation = nil
-                let statusToEmit: AudioStatus?
-                if let status, state.lastStatus != status {
-                    state.lastStatus = status
-                    statusToEmit = status
-                } else {
-                    statusToEmit = nil
-                }
-                return (cont, statusToEmit)
-            }
+            lock.withLock { finish(status, state: &$0) }
+        }
 
-            if let terminalStatus = result.1 {
-                result.0?.yield(.status(terminalStatus))
+        private func finish(_ status: AudioStatus?, state: inout State) {
+            guard !state.isFinished else { return }
+            state.isFinished = true
+            queue.finish(terminal: status.map { .status($0) }) { event in
+                switch event {
+                case .status, .providerSelected, .providerUnavailable: true
+                case .volatile, .final, .questionEnd: false
+                }
             }
-            result.0?.finish()
         }
     }
 
@@ -234,18 +212,19 @@ actor SystemAudioService: InterviewAudioService {
 
         let priorTeardown = retireActiveSession(terminalStatus: .stopped)
 
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: AudioEvent.self,
-            bufferingPolicy: .unbounded
-        )
-        let sink = GenerationEventSink(generation: generation, continuation: continuation)
-
-        continuation.onTermination = { [weak self] _ in
-            guard !sink.isFinished else { return }
-            Task { [weak self] in
-                await self?.handleConsumerCancellation(generation: generation)
+        let sink = GenerationEventSink { [weak self] in
+            Task {
+                await self?.failCurrentSession(generation: generation, failure: .discontinuity, origin: .consumer)
             }
         }
+        let queue = sink.queue
+        let stream = AsyncStream<AudioEvent>(unfolding: {
+            try? await queue.next()
+        }, onCancel: { [weak self] in
+            Task {
+                await self?.handleConsumerCancellation(generation: generation)
+            }
+        })
 
         sink.emitStatus(.checking)
 
@@ -359,6 +338,7 @@ actor SystemAudioService: InterviewAudioService {
     }
 
     private enum SessionFailureOrigin {
+        case consumer
         case runLoop
         case pcmPump
         case activity
@@ -420,6 +400,8 @@ actor SystemAudioService: InterviewAudioService {
 
         let callerTask: Task<Void, Never>?
         switch origin {
+        case .consumer:
+            callerTask = nil
         case .runLoop:
             callerTask = runTask
         case .pcmPump:
@@ -439,10 +421,8 @@ actor SystemAudioService: InterviewAudioService {
             }
         }
         pendingTeardownTask = fullDrain
-        await teardown.value
-
-        // Emit terminal failure and finish stream only after capture and decoder teardown completes.
         current.sink.finish(withTerminalStatus: .failed(failure))
+        await teardown.value
     }
 
     private func runSession(
@@ -824,12 +804,13 @@ actor SystemAudioService: InterviewAudioService {
         if event.isFinal {
             handleFinal(event.transcriptSegment, generation: generation, sink: sink)
         } else {
-            handleVolatile(event.transcriptSegment, generation: generation, sink: sink)
+            handleVolatile(event.transcriptSegment, segmentID: event.segmentID, generation: generation, sink: sink)
         }
     }
 
     private func handleVolatile(
         _ segment: TranscriptSegment,
+        segmentID: UInt64,
         generation: UInt64,
         sink: GenerationEventSink
     ) {
@@ -846,7 +827,7 @@ actor SystemAudioService: InterviewAudioService {
         }
         session.lastVolatile = valid
         activeSession = session
-        sink.emitEvent(.volatile(valid))
+        sink.emitEvent(.volatile(valid), previewID: segmentID)
     }
 
     private func handleFinal(
@@ -920,6 +901,8 @@ actor SystemAudioService: InterviewAudioService {
             return .unsupportedLocale
         case .assetsMissing, .assetsInvalid:
             return .assets
+        case .discontinuity:
+            return .discontinuity
         case .invalidAudioFormat:
             return .conversion
         case .initializationFailed, .runtimeFailure, .generationMismatch:

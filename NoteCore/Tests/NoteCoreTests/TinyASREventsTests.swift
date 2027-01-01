@@ -3,6 +3,27 @@ import XCTest
 @testable import NoteCore
 
 final class TinyASREventsTests: XCTestCase {
+    func testPinnedEOUScoresDoNotCreateOrDiscardCommits() {
+        var mapper = TinyASRTranscriptMapper(generation: 1, streamTimeOffset: .seconds(1))
+        for score in [0.1, 0.5, 0.9] {
+            XCTAssertTrue(mapper.ingest([.eou(at: 0.48, probability: score)]).isEmpty)
+            XCTAssertEqual(mapper.lastEOU?.indicatesSentenceEnd, score > 0.5)
+            XCTAssertEqual(mapper.currentSegmentID, 1)
+        }
+
+        let finals = mapper.ingest([
+            .commit([TinyASRWord(text: "前半", start: 0.1, end: 0.4)]),
+            .eou(at: 0.9, probability: 0.1),
+            .commit([TinyASRWord(text: "後半ですか？", start: 0.5, end: 0.8)]),
+        ])
+        XCTAssertEqual(finals.map(\.segmentID), [1, 2])
+        XCTAssertEqual(finals.map(\.range), [
+            .milliseconds(1100) ..< .milliseconds(1400),
+            .milliseconds(1500) ..< .milliseconds(1800),
+        ])
+        XCTAssertTrue(finals.allSatisfy(\.isFinal))
+    }
+
     func testParsesValidPinnedSchemaEventsAndJoinRules() throws {
         let json = #"""
         [
