@@ -1,0 +1,5 @@
+module CTinyASRSystem [system] {
+    header "shim.h"
+    link "z"
+    export *
+}
