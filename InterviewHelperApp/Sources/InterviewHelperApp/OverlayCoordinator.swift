@@ -484,6 +484,7 @@ final class OverlayCoordinator: OverlaySurface {
             audioStatus: state.audioStatus,
             acpStatus: state.acpStatus,
             importMessages: state.importMessages,
+            noteCount: state.noteCount,
             transcriptionProvider: transcriptionProvider ?? state.transcriptionProvider,
             activeTranscriptionProvider: state.activeTranscriptionProvider,
             transcriptionFallbackReason: state.transcriptionFallbackReason,

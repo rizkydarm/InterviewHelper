@@ -1254,6 +1254,7 @@ final class MatchCoordinator {
             audioStatus: DisplayProjection.formatAudioStatus(latestAudioStatus),
             acpStatus: DisplayProjection.formatACPStatus(latestACPStatus),
             importMessages: importMessages,
+            noteCount: snapshot.notes.count,
             transcriptionProvider: currentSettings.transcriptionProvider,
             activeTranscriptionProvider: activeProvider,
             transcriptionFallbackReason: transcriptionReason,

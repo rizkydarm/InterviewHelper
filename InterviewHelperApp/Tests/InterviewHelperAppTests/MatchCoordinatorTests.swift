@@ -1386,9 +1386,11 @@ final class MatchCoordinatorTests: XCTestCase {
     @MainActor
     func testSuccessfulImportResetsSessionRestartsACPAndRejectsFailedImportWithoutLosingState() async throws {
         let t0 = ContinuousClock().now
-        let h = makeHarness(clockStart: t0)
+        let rev1 = makeSnapshot(revision: 1, markdown: Self.revision1Markdown)
+        let h = makeHarness(initialSnapshot: rev1, clockStart: t0)
         h.coordinator.launch()
-        await waitUntil { await h.store.currentCallCount == 1 }
+        await waitUntil { h.surface.latestState?.noteCount == rev1.notes.count }
+        XCTAssertEqual(h.surface.latestState?.noteCount, rev1.notes.count)
 
         h.coordinator.send(.start)
         await waitUntil { await h.audio.startGenerations == [1] }
@@ -1414,6 +1416,7 @@ final class MatchCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.coordinator.phase, .listening)
         XCTAssertEqual(h.surface.latestState?.content, .empty(transcript: nil, noHit: false))
         XCTAssertNil(h.surface.latestState?.search)
+        XCTAssertEqual(h.surface.latestState?.noteCount, rev2.notes.count)
         await waitUntil { await h.transport.wasMatchCancelled(at: 0) }
 
         // Failed import updates diagnostics only and preserves revision 2 notes and state.
@@ -1433,6 +1436,7 @@ final class MatchCoordinatorTests: XCTestCase {
         }
 
         // ACP was NOT restarted for failed import; revision 2 notes remain searchable!
+        XCTAssertEqual(h.surface.latestState?.noteCount, rev2.notes.count)
         let startCalls = await h.transport.startCalls
         XCTAssertEqual(startCalls.count, 2)
 

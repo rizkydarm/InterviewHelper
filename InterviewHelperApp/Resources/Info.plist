@@ -8,6 +8,8 @@
 	<string>InterviewNoteHelper</string>
 	<key>CFBundleExecutable</key>
 	<string>InterviewHelperApp</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.rizkydarm.InterviewNoteHelper</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -23,6 +25,6 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
-	<true/>
+	<false/>
 </dict>
 </plist>

@@ -4,6 +4,8 @@ import SwiftUI
 
 struct OverlayMenuContent: View {
     let coordinator: OverlayCoordinator
+    let showDashboard: (OpenWindowAction) -> Void
+    @Environment(\.openWindow) private var openWindow
 
     private var textSizeBinding: Binding<OverlayTextSize> {
         Binding(
@@ -24,6 +26,10 @@ struct OverlayMenuContent: View {
     }
 
     var body: some View {
+        Button("Show Dashboard") { showDashboard(openWindow) }
+
+        Divider()
+
         Button("Start Interview Mode") {
             coordinator.requestStartWithRecordingDisclosure()
         }
