@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "manifestVersion": "ja-v1",
+  "assets": [
+    {
+      "id": "ja-model",
+      "role": "model_pack",
+      "providerCompatibilityRevision": "c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+      "upstreamRevision": "444b8ff30da9237f4b0e9532bf483d158dde40cb",
+      "locale": "ja-JP",
+      "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/444b8ff30da9237f4b0e9532bf483d158dde40cb/models/ja.tzf.gz",
+      "downloadBytes": 38764152,
+      "sha256": "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7",
+      "maxExtractedBytes": 43302166,
+      "expectedFiles": [
+        {
+          "relativePath": "ja.tzf",
+          "exactBytes": 43302166,
+          "sha256": "a26b9d0a81371d26fd8bb53feff6488051496d9843da86a74f5838dc560b6da8"
+        }
+      ]
+    },
+    {
+      "id": "silero-vad",
+      "role": "vad",
+      "providerCompatibilityRevision": "c2e03f26442ab2e4b9e14c3919a85eede2f86d84",
+      "upstreamRevision": "444b8ff30da9237f4b0e9532bf483d158dde40cb",
+      "locale": "ja-JP",
+      "url": "https://huggingface.co/TelegramMessenger/TinyASR/resolve/444b8ff30da9237f4b0e9532bf483d158dde40cb/models/silero_vad.onnx.gz",
+      "downloadBytes": 1936861,
+      "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+      "maxExtractedBytes": 2204103,
+      "expectedFiles": [
+        {
+          "relativePath": "silero_vad.onnx",
+          "exactBytes": 2204103,
+          "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+        }
+      ]
+    }
+  ]
+}

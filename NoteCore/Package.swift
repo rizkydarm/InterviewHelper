@@ -14,8 +14,10 @@ let package = Package(
         ),
     ],
     targets: [
+        .systemLibrary(name: "CTinyASRSystem", providers: [.apt(["zlib1g-dev"])]),
         .target(
-            name: "NoteCore"
+            name: "NoteCore",
+            dependencies: ["CTinyASRSystem"]
         ),
         .testTarget(
             name: "NoteCoreTests",

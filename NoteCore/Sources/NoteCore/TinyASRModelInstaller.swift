@@ -1,3 +1,4 @@
+import CTinyASRSystem
 import Foundation
 
 public struct TinyASRActivePointer: Sendable, Equatable, Codable {
@@ -46,6 +47,7 @@ public enum TinyASRModelInstallerError: Error, Sendable, Equatable {
     case sizeMismatch(expected: Int64, actual: Int64)
     case hashMismatch(expected: String, actual: String)
     case pathSafety(TinyASRPathSafetyError)
+    case invalidGzip(String)
     case missingExpectedFile(String)
     case loadabilityCheckFailed(String)
     case ioError(String)
@@ -70,6 +72,8 @@ public enum TinyASRModelInstallerError: Error, Sendable, Equatable {
             return "Downloaded model integrity check failed. Retry the download."
         case .pathSafety:
             return "Model package failed safety verification and was rejected. Retry or check for an app update."
+        case .invalidGzip:
+            return "The compressed model package is invalid or incomplete. Retry or check for an app update."
         case .missingExpectedFile(let path):
             return "Required model file is missing (\(path)). Download or repair the model in Settings."
         case .loadabilityCheckFailed:
@@ -130,7 +134,7 @@ public struct SystemTinyASRDiskSpaceProvider: TinyASRDiskSpaceProvider {
     }
 }
 
-/// Default unpacker for single direct-file assets (copies verified download to the single expected relative path).
+/// Unpacker for single direct-file assets (copies verified download to the single expected relative path).
 /// Archive formats (.tar/.zip) should supply a verified streaming unpacker that validates entries through `TinyASRPathSafety`.
 public struct DirectFileTinyASRAssetUnpacker: TinyASRAssetUnpacker {
     public init() {}
@@ -195,7 +199,7 @@ public actor TinyASRModelInstaller {
         rootURL: URL,
         downloader: any TinyASRAssetDownloader,
         diskSpace: any TinyASRDiskSpaceProvider = SystemTinyASRDiskSpaceProvider(),
-        unpacker: any TinyASRAssetUnpacker = DirectFileTinyASRAssetUnpacker(),
+        unpacker: any TinyASRAssetUnpacker = DefaultTinyASRAssetUnpacker(),
         loadability: any TinyASRLoadabilityChecker = FileExistenceTinyASRLoadabilityChecker()
     ) {
         self.rootURL = rootURL.standardizedFileURL
@@ -354,17 +358,17 @@ public actor TinyASRModelInstaller {
         let downloadsDir = stagingDir.appendingPathComponent("downloads", isDirectory: true)
         let unpackedDir = stagingDir.appendingPathComponent("unpacked", isDirectory: true)
 
+        defer {
+            try? fileManager.removeItem(at: stagingDir)
+        }
         do {
             try fileManager.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
             try fileManager.createDirectory(at: unpackedDir, withIntermediateDirectories: true)
         } catch {
             throw TinyASRModelInstallerError.ioError(String(describing: error))
         }
-        defer {
-            try? fileManager.removeItem(at: stagingDir)
-        }
 
-        // Download & verify all assets before unpacking.
+        // Verify each download before unpacking it into staging.
         for asset in manifest.assets {
             if Task.isCancelled {
                 throw TinyASRModelInstallerError.cancelled
@@ -440,14 +444,16 @@ public actor TinyASRModelInstaller {
 
         onProgress(.committing)
         let targetVersionDir = versionsRootURL.appendingPathComponent(manifest.manifestVersion, isDirectory: true)
-        let backupVersionDir = versionsRootURL.appendingPathComponent(".backup-\(stagingID)", isDirectory: true)
         let hadExistingSameVersion = fileManager.fileExists(atPath: targetVersionDir.path)
 
+        var published = false
         do {
             if hadExistingSameVersion {
-                try fileManager.moveItem(at: targetVersionDir, to: backupVersionDir)
+                try swapVersionDirectories(unpackedDir, targetVersionDir)
+            } else {
+                try fileManager.moveItem(at: unpackedDir, to: targetVersionDir)
             }
-            try fileManager.moveItem(at: unpackedDir, to: targetVersionDir)
+            published = true
 
             let totalInstalledBytes = manifest.allExpectedFiles.reduce(Int64(0)) { $0 + $1.exactBytes }
             let pointer = TinyASRActivePointer(
@@ -457,19 +463,14 @@ public actor TinyASRModelInstaller {
             )
             try writeActivePointerAtomically(pointer)
 
-            if hadExistingSameVersion {
-                try? fileManager.removeItem(at: backupVersionDir)
-            }
             onProgress(.completed(manifestVersion: pointer.manifestVersion, totalBytes: pointer.totalBytes))
             return pointer
         } catch {
-            // Roll back same-version swap if publishing failed.
-            if hadExistingSameVersion {
-                if fileManager.fileExists(atPath: targetVersionDir.path) {
+            if published {
+                if hadExistingSameVersion {
+                    try? swapVersionDirectories(unpackedDir, targetVersionDir)
+                } else {
                     try? fileManager.removeItem(at: targetVersionDir)
-                }
-                if fileManager.fileExists(atPath: backupVersionDir.path) {
-                    try? fileManager.moveItem(at: backupVersionDir, to: targetVersionDir)
                 }
             }
             throw TinyASRModelInstallerError.ioError(String(describing: error))
@@ -611,15 +612,16 @@ public actor TinyASRModelInstaller {
         }
     }
 
+    private func swapVersionDirectories(_ staged: URL, _ published: URL) throws {
+        let result = tinyasr_swap_directories(staged.path, published.path)
+        guard result == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(result))
+        }
+    }
+
     private func writeActivePointerAtomically(_ pointer: TinyASRActivePointer) throws {
         let data = try JSONEncoder().encode(pointer)
-        let tempURL = rootURL.appendingPathComponent(".active-\(UUID().uuidString).tmp", isDirectory: false)
-        try data.write(to: tempURL, options: [.atomic])
-        if fileManager.fileExists(atPath: activePointerURL.path) {
-            _ = try fileManager.replaceItemAt(activePointerURL, withItemAt: tempURL)
-        } else {
-            try fileManager.moveItem(at: tempURL, to: activePointerURL)
-        }
+        try data.write(to: activePointerURL, options: [.atomic])
     }
 
     private static func iso8601Now() -> String {

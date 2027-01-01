@@ -3,6 +3,125 @@ import XCTest
 @testable import NoteCore
 
 final class TinyASRModelTests: XCTestCase {
+    func testBundledJapaneseManifestMatchesPinnedRuntime() throws {
+        let repository = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // NoteCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // NoteCore
+            .deletingLastPathComponent()
+        let resource = repository.appendingPathComponent("InterviewHelperApp/Resources/TinyASRModelManifest.json")
+        let manifest = try TinyASRModelManifest.decodeValidated(from: Data(contentsOf: resource))
+
+        XCTAssertEqual(manifest.assets.count, 2)
+        for (role, filename) in [(TinyASRModelAssetRole.modelPack, "ja.tzf"), (.vad, "silero_vad.onnx")] {
+            let asset = try XCTUnwrap(manifest.assets.first { $0.role == role })
+            XCTAssertEqual(asset.locale, "ja-JP")
+            XCTAssertEqual(asset.providerCompatibilityRevision, TinyASRContractVersion.pinnedCommit)
+            XCTAssertEqual(asset.url.absoluteString,
+                           "https://huggingface.co/TelegramMessenger/TinyASR/resolve/\(asset.upstreamRevision)/models/\(filename).gz")
+            XCTAssertEqual(asset.upstreamRevision.count, 40)
+            XCTAssertEqual(asset.expectedFiles.map(\.relativePath), [filename])
+            XCTAssertEqual(asset.maxExtractedBytes, asset.expectedFiles.first?.exactBytes)
+        }
+    }
+
+    func testGzipInstallerVerifiesAndPublishesModel() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (gzip, model) = try gzipFixture()
+        // A gzip filename spanning the input chunk boundary must be read incrementally.
+        var archive = Data(gzip.prefix(10))
+        archive[3] = 0x08
+        archive.append(Data(repeating: 0x61, count: 65_536))
+        archive.append(0)
+        archive.append(gzip.dropFirst(10))
+
+        let manifest = gzipManifest(archive: archive, model: model, exactBytes: Int64(model.count))
+        let installer = TinyASRModelInstaller(
+            rootURL: root,
+            downloader: StubDownloader(payloads: [manifest.assets[0].url: archive, manifest.assets[1].url: Data("vad-payload".utf8)]),
+            diskSpace: StubDiskSpace(available: Int64.max)
+        )
+        // A reinstall exercises atomic replacement of an existing version.
+        for _ in 0..<2 {
+            let pointer = try await installer.install(manifest: manifest)
+            XCTAssertEqual(pointer.totalBytes, Int64(model.count + "vad-payload".utf8.count))
+            let directory = try await installer.validateActiveVersion(against: manifest)
+            XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("models/ja.tzf")), model)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("staging").path), [])
+    }
+
+    func testGzipInstallerRejectsInvalidArchivesAndPreservesActiveVersion() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (gzip, model) = try gzipFixture()
+        let original = makeValidManifest()
+        let downloader = StubDownloader(payloads: [
+            original.assets[0].url: Data("model-payload".utf8),
+            original.assets[1].url: Data("vad-payload".utf8),
+        ])
+        let installer = TinyASRModelInstaller(
+            rootURL: root, downloader: downloader, diskSpace: StubDiskSpace(available: Int64.max)
+        )
+        let active = try await installer.install(manifest: original)
+        var corrupt = gzip
+        corrupt[corrupt.count - 8] ^= 1 // The trailer CRC.
+        let size = Int64(model.count)
+        let badModel = Data(repeating: 1, count: model.count)
+        let cases: [(String, Data, Data, Int64, TinyASRModelInstallerError)] = [
+            ("bad header", Data(repeating: 0, count: gzip.count), model, size, .invalidGzip("ja-model")),
+            ("wrong CRC", corrupt, model, size, .invalidGzip("ja-model")),
+            ("truncated", Data(gzip.dropLast()), model, size, .invalidGzip("ja-model")),
+            ("trailing byte", gzip + Data([0]), model, size, .invalidGzip("ja-model")),
+            ("second member", gzip + gzip, model, size, .invalidGzip("ja-model")),
+            ("expansion", gzip, model, 32, .pathSafety(.expansionLimitExceeded(maxBytes: 32, actualBytes: 65_536))),
+            ("short output", gzip, model, size + 1, .sizeMismatch(expected: size + 1, actual: size)),
+            ("wrong installed hash", gzip, badModel, size,
+             .hashMismatch(expected: TinyASRSHA256.hex(of: badModel), actual: TinyASRSHA256.hex(of: model))),
+        ]
+
+        for (name, archive, expectedModel, expectedSize, expectedError) in cases {
+            let manifest = gzipManifest(archive: archive, model: expectedModel, exactBytes: expectedSize)
+            await downloader.setPayloads([manifest.assets[0].url: archive, manifest.assets[1].url: Data("vad-payload".utf8)])
+            do {
+                _ = try await installer.install(manifest: manifest)
+                XCTFail("Expected failure for \(name)")
+            } catch let error as TinyASRModelInstallerError {
+                XCTAssertEqual(error, expectedError, name)
+            }
+            let pointer = await installer.activePointer()
+            XCTAssertEqual(pointer, active, name)
+            _ = try await installer.validateActiveVersion(against: original)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("versions").path), ["v1"], name)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("staging").path), [], name)
+        }
+    }
+
+    private func gzipFixture() throws -> (Data, Data) {
+        let encoded = "H4sIAAAAAAACA+3BMQEAAADCoPVP7WENoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABuzc3ofgAAAgA="
+        return (try XCTUnwrap(Data(base64Encoded: encoded)), Data(repeating: 0, count: 131_072))
+    }
+
+    private func gzipManifest(archive: Data, model: Data, exactBytes: Int64) -> TinyASRModelManifest {
+        let asset = TinyASRModelAsset(
+            id: "ja-model",
+            role: .modelPack,
+            providerCompatibilityRevision: "compat-1",
+            upstreamRevision: "rev-abc123",
+            locale: "ja-JP",
+            url: URL(string: "https://example.com/models/ja.tzf.gz")!,
+            downloadBytes: Int64(archive.count),
+            sha256: TinyASRSHA256.hex(of: archive),
+            maxExtractedBytes: exactBytes,
+            expectedFiles: [
+                TinyASRExpectedFile(relativePath: "models/ja.tzf", exactBytes: exactBytes, sha256: TinyASRSHA256.hex(of: model)),
+            ]
+        )
+        let vad = makeValidManifest().assets[1]
+        return TinyASRModelManifest(schemaVersion: 1, manifestVersion: "gzip-v2", assets: [asset, vad])
+    }
+
     // MARK: - Helpers
 
     private func makeTempDir() throws -> URL {
