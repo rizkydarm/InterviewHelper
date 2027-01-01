@@ -28,6 +28,8 @@ enum AudioStatus: Sendable, Equatable {
 
 enum AudioEvent: Sendable, Equatable {
     case status(AudioStatus)
+    case providerSelected(STTProviderID, fallbackReason: String?)
+    case providerUnavailable(reason: String)
     case volatile(TranscriptSegment)
     case final(TranscriptSegment)
     case questionEnd(DetectedQuestion)
@@ -35,7 +37,14 @@ enum AudioEvent: Sendable, Equatable {
 
 protocol InterviewAudioService: Actor {
     func start(generation: UInt64) -> AsyncStream<AudioEvent>
+    func start(generation: UInt64, provider: TranscriptionProviderKind) -> AsyncStream<AudioEvent>
     func stop(generation: UInt64) async
+}
+
+extension InterviewAudioService {
+    func start(generation: UInt64, provider: TranscriptionProviderKind) -> AsyncStream<AudioEvent> {
+        start(generation: generation)
+    }
 }
 
 // MARK: - Actionable Permission & Status Guidance

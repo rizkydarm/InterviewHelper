@@ -11,6 +11,7 @@ final class MatchCoordinator {
     private let surface: any OverlaySurface
     private let clock: any MatchClock
     private let workExecutor: any LiveMatchWorkExecutor
+    private let tinyASRModel: TinyASRModelProvisioning?
     private let latestSearchVersion = LatestVersionTracker()
 
     private(set) var phase: MatchPhase = .idle
@@ -45,6 +46,16 @@ final class MatchCoordinator {
 
     private var latestAudioStatus: AudioStatus?
     private var latestACPStatus: ACPStatus?
+    private var requestedProvider: TranscriptionProviderKind = .apple
+    private var activeProvider: TranscriptionProviderKind?
+    private var transcriptionReason: String?
+    private var canRetryWithApple = false
+
+    private var modelStatus = "Checking model…"
+    private var modelCanDelete = false
+    private var modelProgress: Double?
+    private var modelTask: Task<Void, Never>?
+    private var modelOperationID: UInt64 = 0
 
     private enum ModalPickerCommand {
         case importNotes
@@ -70,7 +81,8 @@ final class MatchCoordinator {
         picker: any ImportPicker,
         surface: any OverlaySurface,
         clock: any MatchClock = SystemMatchClock(),
-        workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker()
+        workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker(),
+        tinyASRModel: TinyASRModelProvisioning? = nil
     ) {
         self.transport = transport
         self.audio = audio
@@ -80,6 +92,7 @@ final class MatchCoordinator {
         self.surface = surface
         self.clock = clock
         self.workExecutor = workExecutor
+        self.tinyASRModel = tinyASRModel
     }
 
     func launch() {
@@ -89,6 +102,13 @@ final class MatchCoordinator {
         isLaunched = true
 
         currentSettings = settings.load()
+        if let tinyASRModel {
+            runModelOperation {
+                try await tinyASRModel.installer.recoverAbandonedStaging()
+            }
+        } else {
+            modelStatus = TinyASRModelProvisioning.unavailableMessage
+        }
         surface.bind { [weak self] action in
             self?.send(action)
         }
@@ -112,6 +132,9 @@ final class MatchCoordinator {
             handleShortcut(shortcut)
         case .start:
             handleStart()
+        case .retryWithApple:
+            guard canRetryWithApple else { return }
+            handleStart(providerOverride: .apple)
         case .stop:
             stopInterview(retainingAudioFailure: nil)
         case .importNotes:
@@ -144,6 +167,11 @@ final class MatchCoordinator {
         }
         isShuttingDown = true
 
+        let pendingModelOperation = modelTask
+        pendingModelOperation?.cancel()
+        activeProvider = nil
+        transcriptionReason = nil
+        canRetryWithApple = false
         invalidateActiveQuestion()
         let stopInterviewGen = nextInterviewGeneration()
         let stopACPGen = nextACPGeneration()
@@ -183,6 +211,7 @@ final class MatchCoordinator {
             async let audioStop: Void = audio.stop(generation: stopInterviewGen)
             async let acpStop: Void = transport.stop(generation: stopACPGen)
             _ = await (audioStop, acpStop)
+            await pendingModelOperation?.value
         }
         teardownTask = task
         await task.value
@@ -238,11 +267,16 @@ final class MatchCoordinator {
 
     // MARK: - Interview Lifecycle
 
-    private func handleStart() {
+    private func handleStart(providerOverride: TranscriptionProviderKind? = nil) {
         guard !isRunning, !isShuttingDown else {
             return
         }
 
+        let provider = providerOverride ?? currentSettings.transcriptionProvider
+        requestedProvider = provider
+        activeProvider = nil
+        transcriptionReason = nil
+        canRetryWithApple = false
         isRunning = true
         automaticPhase = .listening
         latestAudioStatus = .checking
@@ -258,11 +292,12 @@ final class MatchCoordinator {
         acpStatusTask?.cancel()
         audioEventTask?.cancel()
 
-        // Dispatch ACP initialization strictly before starting audio capture, without awaiting readiness.
+        // Retire the previous generation before dispatching ACP, then start audio without waiting for ACP readiness.
+        let priorTeardown = teardownTask
         startupDispatchTask = Task { @MainActor [weak self] in
-            guard let self else {
-                return
-            }
+            await priorTeardown?.value
+            guard let self, !Task.isCancelled, self.interviewGeneration == interviewGen,
+                  self.isRunning, !self.isShuttingDown else { return }
             let acpStream = await self.transport.start(generation: acpGen, cliPath: cliPath)
             if !Task.isCancelled &&
                 self.acpGeneration == acpGen &&
@@ -274,7 +309,7 @@ final class MatchCoordinator {
             if self.interviewGeneration == interviewGen &&
                 self.isRunning &&
                 !self.isShuttingDown {
-                let audioStream = await self.audio.start(generation: interviewGen)
+                let audioStream = await self.audio.start(generation: interviewGen, provider: provider)
                 if self.interviewGeneration == interviewGen &&
                     self.isRunning &&
                     !self.isShuttingDown {
@@ -307,6 +342,11 @@ final class MatchCoordinator {
         isNoHit = false
         _ = advanceSearchVersion()
         searchState = nil
+        if failure == nil {
+            transcriptionReason = nil
+            canRetryWithApple = false
+        }
+        activeProvider = nil
         latestAudioStatus = failure.map { .failed($0) }
         latestACPStatus = nil
 
@@ -399,10 +439,22 @@ final class MatchCoordinator {
         switch event {
         case .status(let status):
             if case .failed(let failure) = status {
+                canRetryWithApple = requestedProvider == .tinyASR && activeProvider != .apple &&
+                    failure != .denied(.systemAudio)
+                if canRetryWithApple, transcriptionReason == nil {
+                    transcriptionReason = "tinyASR stopped. Retry transcription or use manual search."
+                }
                 stopInterview(retainingAudioFailure: failure)
                 return
             }
             latestAudioStatus = status
+            renderCurrentState()
+        case .providerSelected(let provider, let reason):
+            activeProvider = provider == .apple ? .apple : .tinyASR
+            transcriptionReason = reason
+            renderCurrentState()
+        case .providerUnavailable(let reason):
+            transcriptionReason = reason
             renderCurrentState()
         case .volatile(let segment):
             latestTranscript = segment.text
@@ -1109,12 +1161,74 @@ final class MatchCoordinator {
     }
 
     private func handleDownloadTinyASRModel() {
-        // Explicit model download wiring connects to the pinned manifest in Phase 2 integration.
-        renderCurrentState()
+        guard let tinyASRModel, modelTask == nil, !isRunning else { return }
+        modelStatus = "Downloading model…"
+        modelProgress = 0
+        let operationID = modelOperationID &+ 1
+        runModelOperation { [weak self] in
+            try await tinyASRModel.installAssets(for: TinyASRModelProvisioning.localeIdentifier) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    guard let self, self.modelOperationID == operationID,
+                          let progress = self.modelProgress, let fraction, !self.isShuttingDown else { return }
+                    self.modelProgress = max(progress, min(fraction, 1))
+                    if fraction >= 1 {
+                        self.modelStatus = "Verifying model…"
+                    }
+                    self.renderCurrentState()
+                }
+            }
+        }
     }
 
     private func handleDeleteTinyASRModel() {
-        // Explicit model removal is deferred while an active session uses the model.
+        guard let tinyASRModel, modelTask == nil, !isRunning, modelCanDelete else { return }
+        modelStatus = "Removing model…"
+        runModelOperation {
+            try await tinyASRModel.installer.deleteActiveModel()
+        }
+    }
+
+    private func runModelOperation(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard let tinyASRModel else { return }
+        modelOperationID &+= 1
+        let previousTeardown = teardownTask
+        modelTask = Task { [weak self] in
+            await previousTeardown?.value
+            guard let self, !Task.isCancelled else { return }
+            let errorMessage: String?
+            do {
+                if self.isRunning && self.requestedProvider == .tinyASR {
+                    throw TinyASRModelInstallerError.modelInUse
+                }
+                try await operation()
+                errorMessage = nil
+            } catch let error as TinyASRModelInstallerError {
+                errorMessage = error.userFacingMessage
+            } catch {
+                errorMessage = "Could not access the local tinyASR model. Check disk permissions and retry."
+            }
+
+            guard !Task.isCancelled else { return }
+            let provider = TinyASRSTTProvider(assetLocator: tinyASRModel)
+            let readiness = await provider.readiness(for: TinyASRModelProvisioning.localeIdentifier)
+            let hasModel = await tinyASRModel.installer.activePointer() != nil
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
+
+            let readinessMessage: String
+            switch readiness {
+            case .ready:
+                readinessMessage = "Ready for offline use"
+            case .assetsInvalid(let reason):
+                readinessMessage = reason
+            default:
+                readinessMessage = "Not downloaded"
+            }
+            self.modelCanDelete = hasModel
+            self.modelStatus = [errorMessage, readinessMessage].compactMap { $0 }.joined(separator: " ")
+            self.modelProgress = nil
+            self.modelTask = nil
+            self.renderCurrentState()
+        }
         renderCurrentState()
     }
 
@@ -1140,7 +1254,15 @@ final class MatchCoordinator {
             audioStatus: DisplayProjection.formatAudioStatus(latestAudioStatus),
             acpStatus: DisplayProjection.formatACPStatus(latestACPStatus),
             importMessages: importMessages,
-            transcriptionProvider: currentSettings.transcriptionProvider
+            transcriptionProvider: currentSettings.transcriptionProvider,
+            activeTranscriptionProvider: activeProvider,
+            transcriptionFallbackReason: transcriptionReason,
+            tinyASRModelStatus: modelStatus,
+            tinyASRDownloadProgress: modelProgress,
+            tinyASRDownloadSizeBytes: tinyASRModel?.manifest.totalDownloadBytes,
+            tinyASRCanDelete: modelCanDelete && modelTask == nil && !isRunning,
+            tinyASRCanDownload: tinyASRModel != nil && modelTask == nil && !isRunning,
+            canRetryWithApple: canRetryWithApple
         )
         lastRenderedState = state
         surface.render(state)

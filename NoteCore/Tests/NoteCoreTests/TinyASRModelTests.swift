@@ -586,7 +586,7 @@ private actor StubDownloader: TinyASRAssetDownloader {
         url: URL,
         to destination: URL,
         expectedBytes: Int64,
-        onProgress: @Sendable (Int64, Int64) -> Void
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws {
         guard let data = payloads[url] else {
             throw TinyASRModelInstallerError.downloadFailed("No stub payload for \(url)")
@@ -625,7 +625,7 @@ private struct CancellingDownloader: TinyASRAssetDownloader {
         url: URL,
         to destination: URL,
         expectedBytes: Int64,
-        onProgress: @Sendable (Int64, Int64) -> Void
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws {
         throw CancellationError()
     }

@@ -85,7 +85,7 @@ public protocol TinyASRAssetDownloader: Sendable {
         url: URL,
         to destination: URL,
         expectedBytes: Int64,
-        onProgress: @Sendable (Int64, Int64) -> Void
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws
 }
 
@@ -242,6 +242,8 @@ public actor TinyASRModelInstaller {
         }
     }
 
+    public var isManagingModel: Bool { isOperationInProgress }
+
     /// Returns the currently active pointer if valid and its version directory still exists.
     public func activePointer() -> TinyASRActivePointer? {
         guard let data = try? Data(contentsOf: activePointerURL),
@@ -268,7 +270,10 @@ public actor TinyASRModelInstaller {
     }
 
     /// Validates that the active version matches `manifest` (expected files, no symlinks, sizes & SHA-256).
-    public func validateActiveVersion(against manifest: TinyASRModelManifest) throws -> URL {
+    public func validateActiveVersion(
+        against manifest: TinyASRModelManifest,
+        checkLoadability: Bool = true
+    ) throws -> URL {
         try validateManifestOrThrow(manifest)
         guard let pointer = activePointer(),
               pointer.manifestVersion == manifest.manifestVersion else {
@@ -278,7 +283,9 @@ public actor TinyASRModelInstaller {
         do {
             try TinyASRPathSafety.verifyNoSymlinksInDirectory(root: versionDir, fileManager: fileManager)
             try verifyExtractedFiles(manifest: manifest, in: versionDir)
-            try loadability.verifyLoadable(versionDirectory: versionDir, manifest: manifest)
+            if checkLoadability {
+                try loadability.verifyLoadable(versionDirectory: versionDir, manifest: manifest)
+            }
         } catch let error as TinyASRModelInstallerError {
             throw error
         } catch let error as TinyASRPathSafetyError {
@@ -312,7 +319,7 @@ public actor TinyASRModelInstaller {
     /// Preserves the previous ready version on cancellation, corruption, disk exhaustion, or load failure.
     public func install(
         manifest: TinyASRModelManifest,
-        onProgress: @Sendable (TinyASRInstallProgress) -> Void = { _ in }
+        onProgress: @escaping @Sendable (TinyASRInstallProgress) -> Void = { _ in }
     ) async throws -> TinyASRActivePointer {
         guard !isOperationInProgress else {
             throw TinyASRModelInstallerError.alreadyInProgress

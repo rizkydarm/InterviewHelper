@@ -282,6 +282,10 @@ jobs:
 
           cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
           chmod +x "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
+          manifest="InterviewHelperApp/Resources/TinyASRModelManifest.json"
+          if [[ -f "${manifest}" ]]; then
+            cp "${manifest}" "${APP_DIR}/Contents/Resources/TinyASRModelManifest.json"
+          fi
           cp "ThirdParty/tinyasr/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
           test -s "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
 

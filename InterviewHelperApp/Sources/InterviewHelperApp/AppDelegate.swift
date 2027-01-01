@@ -10,15 +10,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     override init() {
         let overlayCoordinator = OverlayCoordinator()
+        let model = TinyASRModelProvisioning.bundled()
+        let locator: any TinyASRAssetLocator
+        if let model {
+            locator = model
+        } else {
+            locator = FileSystemTinyASRAssetLocator(missingReason: TinyASRModelProvisioning.unavailableMessage)
+        }
+        let tinyASR = TinyASRSTTProvider(assetLocator: locator)
         self.coordinator = overlayCoordinator
         self.matchCoordinator = MatchCoordinator(
             transport: ACPClient(),
-            audio: SystemAudioService(),
+            audio: SystemAudioService(experimentalProvider: tinyASR),
             store: SQLiteNoteStore(),
             settings: DefaultsSettingsStore(),
             picker: AppImportPicker(),
             surface: overlayCoordinator,
-            clock: SystemMatchClock()
+            clock: SystemMatchClock(),
+            tinyASRModel: model
         )
         super.init()
     }

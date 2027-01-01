@@ -326,6 +326,7 @@ final class MatchCoordinatorTests: XCTestCase {
     private actor FakeAudioService: InterviewAudioService {
         private let orderLog: CallOrderLog
         private(set) var startGenerations: [UInt64] = []
+        private(set) var startProviders: [TranscriptionProviderKind] = []
         private(set) var stopGenerations: [UInt64] = []
         private var continuations: [UInt64: AsyncStream<AudioEvent>.Continuation] = [:]
 
@@ -334,6 +335,11 @@ final class MatchCoordinatorTests: XCTestCase {
         }
 
         func start(generation: UInt64) -> AsyncStream<AudioEvent> {
+            start(generation: generation, provider: .apple)
+        }
+
+        func start(generation: UInt64, provider: TranscriptionProviderKind) -> AsyncStream<AudioEvent> {
+            startProviders.append(provider)
             orderLog.record("audio.start(\(generation))")
             startGenerations.append(generation)
             let (stream, continuation) = AsyncStream<AudioEvent>.makeStream()
@@ -772,13 +778,26 @@ final class MatchCoordinatorTests: XCTestCase {
         XCTFail("waitUntil timed out before condition became true", file: file, line: line)
     }
 
+    private actor FailingModelDownloader: TinyASRAssetDownloader {
+        private(set) var calls = 0
+
+        func download(
+            url: URL, to destination: URL, expectedBytes: Int64,
+            onProgress: @escaping @Sendable (Int64, Int64) -> Void
+        ) async throws {
+            calls += 1
+            throw TinyASRModelInstallerError.downloadFailed("Fictional test failure")
+        }
+    }
+
     @MainActor
     private func makeHarness(
         initialSnapshot: NoteSnapshot? = nil,
         suspendInitialLoad: Bool = false,
         settings initialSettings: AppSettings = AppSettings(isTranscriptVisible: true, textSize: .small, cliPath: nil),
         clockStart: ContinuousClock.Instant = ContinuousClock().now,
-        workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker()
+        workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker(),
+        tinyASRModel: TinyASRModelProvisioning? = nil
     ) -> (
         coordinator: MatchCoordinator,
         transport: FakeACPTransport,
@@ -807,12 +826,113 @@ final class MatchCoordinatorTests: XCTestCase {
             picker: picker,
             surface: surface,
             clock: clock,
-            workExecutor: workExecutor
+            workExecutor: workExecutor,
+            tinyASRModel: tinyASRModel
         )
         return (coordinator, transport, audio, store, settings, picker, surface, clock, log)
     }
 
     // MARK: - Tests
+
+    @MainActor
+    func testTinyASRDownloadFailureAllowsRetryAndSerializesModelActions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloader = FailingModelDownloader()
+        let installer = TinyASRModelInstaller(rootURL: root, downloader: downloader)
+        let hash = String(repeating: "a", count: 64)
+        let assets = try [(TinyASRModelAssetRole.modelPack, "fixture.tzf"), (.vad, "fixture.onnx")].map { role, file in
+            TinyASRModelAsset(
+                id: role.rawValue, role: role, providerCompatibilityRevision: "fixture",
+                upstreamRevision: "fixture", locale: "ja-JP",
+                url: try XCTUnwrap(URL(string: "https://example.com/\(file)")),
+                downloadBytes: 10, sha256: hash, maxExtractedBytes: 10,
+                expectedFiles: [TinyASRExpectedFile(relativePath: file, exactBytes: 10, sha256: hash)]
+            )
+        }
+        let manifest = TinyASRModelManifest(manifestVersion: "fixture", assets: assets)
+        let versionDirectory = root.appendingPathComponent("versions/fixture")
+        try FileManager.default.createDirectory(at: versionDirectory, withIntermediateDirectories: true)
+        let pointer = TinyASRActivePointer(manifestVersion: "fixture", installedAtISO8601: "2027-01-01T00:00:00Z", totalBytes: 20)
+        try JSONEncoder().encode(pointer).write(to: root.appendingPathComponent("active.json"))
+
+        let h = makeHarness(tinyASRModel: TinyASRModelProvisioning(installer: installer, manifest: manifest))
+        h.coordinator.launch()
+        await waitUntil { h.coordinator.lastRenderedState.tinyASRCanDownload }
+        XCTAssertEqual(h.coordinator.lastRenderedState.tinyASRDownloadSizeBytes, 20)
+
+        h.coordinator.send(.downloadTinyASRModel)
+        XCTAssertEqual(h.coordinator.lastRenderedState.tinyASRDownloadProgress, 0)
+        h.coordinator.send(.downloadTinyASRModel)
+        h.coordinator.send(.deleteTinyASRModel)
+        await waitUntil { h.coordinator.lastRenderedState.tinyASRCanDownload }
+        let calls = await downloader.calls
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(h.coordinator.lastRenderedState.tinyASRModelStatus?.contains("Model download failed") == true)
+        XCTAssertTrue(h.coordinator.lastRenderedState.tinyASRCanDelete)
+        let pointerAfterFailure = await installer.activePointer()
+        XCTAssertEqual(pointerAfterFailure, pointer)
+
+        h.coordinator.send(.deleteTinyASRModel)
+        await waitUntil { h.coordinator.lastRenderedState.tinyASRCanDownload }
+        XCTAssertFalse(h.coordinator.lastRenderedState.tinyASRCanDelete)
+        let pointerAfterDeletion = await installer.activePointer()
+        XCTAssertNil(pointerAfterDeletion)
+        await h.coordinator.shutdown()
+    }
+
+    @MainActor
+    func testTranscriptionPreferenceAppliesAtNextStart() async {
+        let h = makeHarness()
+        h.coordinator.launch()
+        h.coordinator.send(.start)
+        await waitUntil { await h.audio.startGenerations.count == 1 }
+        let firstGeneration = await h.audio.startGenerations.first
+        guard let firstGeneration else { return }
+        await h.audio.emit(.providerSelected(.apple, fallbackReason: nil), generation: firstGeneration)
+        await waitUntil { h.coordinator.lastRenderedState.activeTranscriptionProvider == .apple }
+
+        h.coordinator.send(.setTranscriptionProvider(.tinyASR))
+        XCTAssertEqual(h.settings.stored.transcriptionProvider, .tinyASR)
+        XCTAssertEqual(h.coordinator.lastRenderedState.activeTranscriptionProvider, .apple)
+
+        h.coordinator.send(.stop)
+        h.coordinator.send(.start)
+        await waitUntil { await h.audio.startGenerations.count == 2 }
+        let providers = await h.audio.startProviders
+        XCTAssertEqual(providers, [.apple, .tinyASR])
+        guard let secondGeneration = await h.audio.startGenerations.last else { return }
+        await h.audio.emit(.providerSelected(.apple, fallbackReason: "Model missing"), generation: secondGeneration)
+        await waitUntil { h.coordinator.lastRenderedState.transcriptionFallbackReason == "Model missing" }
+        XCTAssertEqual(h.coordinator.lastRenderedState.activeTranscriptionProvider, .apple)
+        XCTAssertEqual(h.settings.stored.transcriptionProvider, .tinyASR)
+        await h.coordinator.shutdown()
+    }
+
+    @MainActor
+    func testTinyASRFailureAllowsManualSearchAndOneSessionAppleRetry() async {
+        let h = makeHarness(settings: AppSettings(
+            isTranscriptVisible: true, textSize: .small, cliPath: nil, transcriptionProvider: .tinyASR
+        ))
+        h.coordinator.launch()
+        h.coordinator.send(.start)
+        await waitUntil { await h.audio.startGenerations.count == 1 }
+        guard let generation = await h.audio.startGenerations.first else { return }
+        await h.audio.emit(.providerSelected(.tinyASR, fallbackReason: nil), generation: generation)
+        await h.audio.emit(.status(.failed(.analysis)), generation: generation)
+        await waitUntil { h.coordinator.lastRenderedState.canRetryWithApple }
+        XCTAssertFalse(h.coordinator.lastRenderedState.isRunning)
+        XCTAssertNil(h.coordinator.lastRenderedState.activeTranscriptionProvider)
+
+        h.coordinator.send(.shortcut(.openSearch))
+        XCTAssertNotNil(h.coordinator.lastRenderedState.search)
+        h.coordinator.send(.retryWithApple)
+        await waitUntil { await h.audio.startGenerations.count == 2 }
+        let providers = await h.audio.startProviders
+        XCTAssertEqual(providers, [.tinyASR, .apple])
+        XCTAssertEqual(h.settings.stored.transcriptionProvider, .tinyASR)
+        await h.coordinator.shutdown()
+    }
 
     @MainActor
     func testLaunchReplacesFixtureLoadsSettingsAndDispatchesACPBeforeAudio() async {
