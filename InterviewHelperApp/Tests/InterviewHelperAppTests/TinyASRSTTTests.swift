@@ -4,6 +4,11 @@ import os
 import XCTest
 @testable import InterviewHelperApp
 
+private struct GateState: Sendable {
+    var resumed = false
+    var timerTask: Task<Void, Never>?
+}
+
 final class TinyASRSTTTests: XCTestCase {
     // MARK: - Test Doubles
 
@@ -214,11 +219,7 @@ final class TinyASRSTTTests: XCTestCase {
         description: String,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        struct GateState {
-            var resumed: Bool = false
-            var timerTask: Task<Void, Never>?
-        }
-        let state = OSAllocatedUnfairLock<GateState>(initialState: GateState())
+        let state = OSAllocatedUnfairLock(initialState: GateState())
         return try await withCheckedThrowingContinuation { continuation in
             let workTask = Task<Void, Never> {
                 let result: Result<T, Error>
@@ -227,7 +228,7 @@ final class TinyASRSTTTests: XCTestCase {
                 } catch {
                     result = .failure(error)
                 }
-                let action: (shouldResume: Bool, timer: Task<Void, Never>?) = state.withLock { gate in
+                let action = state.withLock { gate -> (shouldResume: Bool, timer: Task<Void, Never>?) in
                     guard !gate.resumed else { return (false, nil) }
                     gate.resumed = true
                     let timer = gate.timerTask
