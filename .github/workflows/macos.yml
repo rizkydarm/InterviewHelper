@@ -25,6 +25,7 @@ on:
       - "NoteCore/**"
       - "ThirdParty/tinyasr/**"
       - "Scripts/build-tinyasr-xcframework.sh"
+      - "Scripts/prepare-tinyasr-smoke.sh"
       - ".github/workflows/macos.yml"
 
 permissions:
@@ -102,10 +103,16 @@ jobs:
           END_TS="$(date +%s)"
           echo "tinyASR XCFramework step (${MODE}) completed in $((END_TS - START_TS))s"
 
-      - name: Run app tests (with CTinyASR linked)
+      - name: Prepare cold arm64 tinyASR smoke inputs
+        timeout-minutes: 10
+        run: bash Scripts/prepare-tinyasr-smoke.sh
+
+      - name: Run app tests and required native Japanese decode
+        timeout-minutes: 15
         env:
           INTERVIEW_HELPER_REQUIRE_TINYASR: "1"
-        run: swift test --package-path InterviewHelperApp
+          INTERVIEW_HELPER_REQUIRE_TINYASR_SMOKE: "1"
+        run: swift test --arch arm64 --package-path InterviewHelperApp
 
       - name: Build app (unsigned, verify CTinyASR link)
         env:
@@ -219,10 +226,16 @@ jobs:
           END_TS="$(date +%s)"
           echo "tinyASR XCFramework step (${MODE}) completed in $((END_TS - START_TS))s"
 
-      - name: Run app tests (with CTinyASR linked)
+      - name: Prepare cold arm64 tinyASR smoke inputs
+        timeout-minutes: 10
+        run: bash Scripts/prepare-tinyasr-smoke.sh
+
+      - name: Run app tests and required native Japanese decode
+        timeout-minutes: 15
         env:
           INTERVIEW_HELPER_REQUIRE_TINYASR: "1"
-        run: swift test --package-path InterviewHelperApp
+          INTERVIEW_HELPER_REQUIRE_TINYASR_SMOKE: "1"
+        run: swift test --arch arm64 --package-path InterviewHelperApp
 
       - name: Build Release (arm64)
         id: build
@@ -283,9 +296,7 @@ jobs:
           cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
           chmod +x "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
           manifest="InterviewHelperApp/Resources/TinyASRModelManifest.json"
-          if [[ -f "${manifest}" ]]; then
-            cp "${manifest}" "${APP_DIR}/Contents/Resources/TinyASRModelManifest.json"
-          fi
+          cp "${manifest}" "${APP_DIR}/Contents/Resources/TinyASRModelManifest.json"
           cp "ThirdParty/tinyasr/THIRD_PARTY_NOTICES.md" "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
           test -s "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
@@ -319,6 +330,12 @@ jobs:
           ditto -x -k "${ZIP_PATH}" "${VERIFY_DIR}"
           codesign --verify --strict --verbose=2 "${VERIFY_DIR}/InterviewNoteHelper.app"
           test -s "${VERIFY_DIR}/InterviewNoteHelper.app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+          CONTENTS="${VERIFY_DIR}/InterviewNoteHelper.app/Contents"
+          cmp InterviewHelperApp/Resources/TinyASRModelManifest.json "${CONTENTS}/Resources/TinyASRModelManifest.json"
+          lipo -verify_arch arm64 "${CONTENTS}/MacOS/InterviewHelperApp"
+          UNZIP_MINOS="$(xcrun vtool -arch arm64 -show-build "${CONTENTS}/MacOS/InterviewHelperApp" | awk '$1=="minos"{print $2}')"
+          test "${UNZIP_MINOS}" = "26.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${CONTENTS}/Info.plist")" = "26.0"
 
           (cd "${RUNNER_TEMP}" && shasum -a 256 "${ARTIFACT_NAME}.zip" > "${ARTIFACT_NAME}.zip.sha256")
           cat "${RUNNER_TEMP}/${ARTIFACT_NAME}.zip.sha256"

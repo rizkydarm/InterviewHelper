@@ -180,6 +180,8 @@ public struct FileExistenceTinyASRLoadabilityChecker: TinyASRLoadabilityChecker 
 /// staging recovery, and removal of tinyASR model packs under Application Support.
 public actor TinyASRModelInstaller {
     public static let stagingDirectoryName = "staging"
+    private static let stagingOwnerMarker = ".interview-note-helper-tinyasr"
+    private static let stagingPrefix = "tinyasr-install-"
     public static let versionsDirectoryName = "versions"
     public static let activePointerFileName = "active.json"
     private static let safetyMarginBytes: Int64 = 16 * 1024 * 1024
@@ -233,17 +235,39 @@ public actor TinyASRModelInstaller {
         guard !isOperationInProgress else {
             return
         }
-        guard fileManager.fileExists(atPath: stagingRootURL.path) else {
-            return
-        }
+        guard try existingStorageDirectory(rootURL),
+              try existingStorageDirectory(stagingRootURL)
+        else { return }
         let entries = try fileManager.contentsOfDirectory(
             at: stagingRootURL,
-            includingPropertiesForKeys: nil,
-            options: []
+            includingPropertiesForKeys: nil
         )
         for entry in entries {
-            try? fileManager.removeItem(at: entry)
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(Self.stagingPrefix),
+                  UUID(uuidString: String(name.dropFirst(Self.stagingPrefix.count))) != nil,
+                  (try? existingStorageDirectory(entry)) == true
+            else { continue }
+            let marker = entry.appendingPathComponent(Self.stagingOwnerMarker)
+            let attributes = try? fileManager.attributesOfItem(atPath: marker.path)
+            guard attributes?[.type] as? FileAttributeType == .typeRegular,
+                  attributes?[.size] as? NSNumber == 0
+            else { continue }
+            try fileManager.removeItem(at: entry)
         }
+    }
+
+    private func existingStorageDirectory(_ url: URL) throws -> Bool {
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try fileManager.attributesOfItem(atPath: url.path)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return false
+        }
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+            throw TinyASRModelInstallerError.ioError("Unsafe model storage directory: \(url.path)")
+        }
+        return true
     }
 
     public var isManagingModel: Bool { isOperationInProgress }
@@ -353,16 +377,22 @@ public actor TinyASRModelInstaller {
             )
         }
 
-        let stagingID = UUID().uuidString
+        let stagingID = Self.stagingPrefix + UUID().uuidString
         let stagingDir = stagingRootURL.appendingPathComponent(stagingID, isDirectory: true)
         let downloadsDir = stagingDir.appendingPathComponent("downloads", isDirectory: true)
         let unpackedDir = stagingDir.appendingPathComponent("unpacked", isDirectory: true)
 
+        do {
+            try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: false)
+        } catch {
+            throw TinyASRModelInstallerError.ioError(String(describing: error))
+        }
         defer {
             try? fileManager.removeItem(at: stagingDir)
         }
         do {
-            try fileManager.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+            try Data().write(to: stagingDir.appendingPathComponent(Self.stagingOwnerMarker), options: .withoutOverwriting)
+            try fileManager.createDirectory(at: downloadsDir, withIntermediateDirectories: false)
             try fileManager.createDirectory(at: unpackedDir, withIntermediateDirectories: true)
         } catch {
             throw TinyASRModelInstallerError.ioError(String(describing: error))
@@ -517,9 +547,11 @@ public actor TinyASRModelInstaller {
 
     private func ensureBaseDirectories() throws {
         do {
-            try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
-            try fileManager.createDirectory(at: stagingRootURL, withIntermediateDirectories: true)
-            try fileManager.createDirectory(at: versionsRootURL, withIntermediateDirectories: true)
+            for directory in [rootURL, stagingRootURL, versionsRootURL] {
+                if try !existingStorageDirectory(directory) {
+                    try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+                }
+            }
         } catch {
             throw TinyASRModelInstallerError.ioError(String(describing: error))
         }

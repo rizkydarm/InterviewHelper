@@ -252,6 +252,80 @@ final class STTContractsTests: XCTestCase {
         XCTAssertEqual(result.detectedQuestions[0].segment.text, "志望動機を教えてください。")
     }
 
+    func testStalledTranscriptConsumerCoalescesPreviewsAndDrainsBeforeTerminal() async throws {
+        let queue = BoundedTranscriptQueue<String>(capacity: 3)
+        XCTAssertTrue(queue.yield("obsolete", previewID: 1))
+        XCTAssertTrue(queue.yield("current", previewID: 1))
+        XCTAssertTrue(queue.yield("second segment", previewID: 2))
+        XCTAssertTrue(queue.yield("first final"))
+        XCTAssertFalse(queue.yield("overflowing final"))
+        queue.finish(throwing: STTProviderError.discontinuity)
+
+        try await withTimeout(description: "drain stalled transcript queue") {
+            var iterator = queue.events.makeAsyncIterator()
+            for expected in ["current", "second segment", "first final"] {
+                let actual = try await iterator.next()
+                XCTAssertEqual(actual, expected)
+            }
+            do {
+                _ = try await iterator.next()
+                XCTFail("Overflow must be visible at termination")
+            } catch let error as STTProviderError {
+                XCTAssertEqual(error, .discontinuity)
+            }
+        }
+    }
+
+    func testReplayMatchesLiveDetectorAcrossMoreThanOneMinute() async throws {
+        try await withTimeout(description: "interleaved multi-turn trace") {
+            let config = QuestionDetector.Configuration()
+            let replay = STTReplayHarness.ReplayDetector(generation: 1, configuration: config)
+            var live = QuestionDetector(configuration: config)
+            var liveQuestions: [DetectedQuestion] = []
+            let origin = ContinuousClock().now
+
+            for index in 0..<8 {
+                let offset = Duration.seconds(index * 10)
+                let speech = offset..<(offset + .seconds(1))
+                let silence = speech.upperBound..<(speech.upperBound + .milliseconds(600))
+                let speechObserved = origin + speech.upperBound
+                let silenceObserved = origin + silence.upperBound
+                let finalObserved = speechObserved + .milliseconds(index.isMultiple(of: 2) ? 200 : 800)
+
+                await replay.activity(speech, isSpeechActive: true, observedAt: speechObserved, detectedAt: speechObserved)
+                liveQuestions += live.ingestAudioActivityBatch(
+                    range: speech, isSpeechActive: true, observedAt: speechObserved, detectedAt: speechObserved
+                )
+
+                let final = STTTranscriptEvent(
+                    generation: 1, segmentID: UInt64(index + 1), range: speech,
+                    text: "質問\(index)に答えてください。", isFinal: true
+                )
+                if finalObserved < silenceObserved {
+                    await replay.transcript(final, at: finalObserved)
+                    if let question = live.ingestFinalOutcome(final.transcriptSegment, at: finalObserved).detectedQuestion {
+                        liveQuestions.append(question)
+                    }
+                }
+                await replay.activity(silence, isSpeechActive: false, observedAt: silenceObserved, detectedAt: silenceObserved)
+                liveQuestions += live.ingestAudioActivityBatch(
+                    range: silence, isSpeechActive: false, observedAt: silenceObserved, detectedAt: silenceObserved
+                )
+                if finalObserved > silenceObserved {
+                    await replay.transcript(final, at: finalObserved)
+                    if let question = live.ingestFinalOutcome(final.transcriptSegment, at: finalObserved).detectedQuestion {
+                        liveQuestions.append(question)
+                    }
+                }
+            }
+
+            let result = await replay.result
+            XCTAssertEqual(result.finals.count, 8)
+            XCTAssertEqual(result.detectedQuestions.count, 8)
+            XCTAssertEqual(result.detectedQuestions, liveQuestions)
+        }
+    }
+
     func testReplayCancelsSessionWhenChunkHasWrongGeneration() async throws {
         let origin = ContinuousClock().now
         let wrongGenChunk = STTPCMChunk.float32Mono(

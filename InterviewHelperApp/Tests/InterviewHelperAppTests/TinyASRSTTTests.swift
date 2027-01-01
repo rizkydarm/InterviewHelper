@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import NoteCore
 import os
@@ -334,40 +335,64 @@ final class TinyASRSTTTests: XCTestCase {
         }
     }
 
-    func testNativeModelLoadSkippedWhenModelFilesAbsent() async throws {
-        guard CTinyASRNativeLibrary.isLinkedInBuild else {
-            throw XCTSkip("Skipping native tinyASR model load: CTinyASR.xcframework is not linked.")
-        }
+    func testNativeJapaneseFixtureProducesFinals() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let asrPath = env["INTERVIEW_HELPER_TINYASR_MODEL_PATH"],
+        guard CTinyASRNativeLibrary.isLinkedInBuild,
+              let asrPath = env["INTERVIEW_HELPER_TINYASR_MODEL_PATH"],
               let vadPath = env["INTERVIEW_HELPER_TINYASR_VAD_PATH"],
-              !asrPath.isEmpty,
-              !vadPath.isEmpty,
-              FileManager.default.fileExists(atPath: asrPath),
-              FileManager.default.fileExists(atPath: vadPath)
+              let fixturePath = env["INTERVIEW_HELPER_TINYASR_FIXTURE"]
         else {
-            throw XCTSkip("Skipping native tinyASR model load: model files absent.")
+            if env["INTERVIEW_HELPER_REQUIRE_TINYASR_SMOKE"] == "1" {
+                return XCTFail("Native smoke requires the arm64 runtime, verified models, and Japanese fixture")
+            }
+            throw XCTSkip("Native tinyASR smoke inputs are absent")
         }
 
-        let paths = TinyASRAssetPaths(
-            asrModelURL: URL(fileURLWithPath: asrPath),
-            vadModelURL: URL(fileURLWithPath: vadPath)
-        )
+        let fixture = try AVAudioFile(forReading: URL(fileURLWithPath: fixturePath))
+        XCTAssertEqual(fixture.processingFormat.sampleRate, 16_000)
+        XCTAssertEqual(fixture.processingFormat.channelCount, 1)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(
+            pcmFormat: fixture.processingFormat, frameCapacity: AVAudioFrameCount(fixture.length)
+        ))
+        try fixture.read(into: buffer)
+        let plane = try XCTUnwrap(buffer.floatChannelData?[0])
+        let speech = Array(UnsafeBufferPointer(start: plane, count: Int(buffer.frameLength)))
+        XCTAssertFalse(speech.isEmpty)
+        let silence = [Float](repeating: 0, count: 16_000 * 4)
+        let samples = [Float](repeating: 0, count: 3200) + speech + silence + speech + silence
         let provider = TinyASRSTTProvider(
-            assetLocator: FileSystemTinyASRAssetLocator(paths: paths),
+            assetLocator: FileSystemTinyASRAssetLocator(paths: TinyASRAssetPaths(
+                asrModelURL: URL(fileURLWithPath: asrPath),
+                vadModelURL: URL(fileURLWithPath: vadPath)
+            )),
             nativeLibrary: CTinyASRNativeLibrary()
         )
-        let readiness = try await withTimeout(.seconds(5), description: "native readiness check") {
-            await provider.readiness(for: "ja-JP")
-        }
-        XCTAssertEqual(readiness, .ready)
-
-        let session = try await withTimeout(.seconds(15), description: "native tinyASR model load") {
+        let session = try await withTimeout(.seconds(15), description: "native model load") {
             try await provider.createSession(generation: 1, localeIdentifier: "ja-JP")
         }
-        try await withTimeout(.seconds(5), description: "native tinyASR session cancel") {
-            await session.cancel()
+        let finals = try await withTimeout(.seconds(45), description: "native Japanese decode and drain") {
+            async let received: [STTTranscriptEvent] = {
+                var finals: [STTTranscriptEvent] = []
+                for try await event in session.events where event.isFinal { finals.append(event) }
+                return finals
+            }()
+            for start in stride(from: 0, to: samples.count, by: 640) {
+                try await session.append(.float32Mono(
+                    generation: 1,
+                    samples: Array(samples[start..<min(start + 640, samples.count)]),
+                    streamTime: .microseconds(Int64(start) * 125 / 2),
+                    monotonicAnchor: ContinuousClock().now
+                ))
+            }
+            try await session.finish()
+            return try await received
         }
+        XCTAssertGreaterThanOrEqual(finals.count, 2)
+        XCTAssertEqual(Set(finals.map(\.segmentID)).count, finals.count)
+        XCTAssertTrue(finals.allSatisfy { $0.generation == 1 && !$0.range.isEmpty })
+        XCTAssertTrue(zip(finals, finals.dropFirst()).allSatisfy { $0.range.upperBound <= $1.range.lowerBound })
+        let text = finals.map(\.text).joined()
+        XCTAssertTrue(text.contains("動機") || text.contains("ください"), "Unexpected Japanese finals: \(text)")
     }
 
     // MARK: - Provider Readiness & Contract Tests
@@ -603,6 +628,38 @@ final class TinyASRSTTTests: XCTestCase {
         let sessionFreeIndex = try XCTUnwrap(entries.firstIndex(of: "session_free"))
         let modelsFreeIndex = try XCTUnwrap(entries.firstIndex(of: "models_free"))
         XCTAssertLessThan(sessionFreeIndex, modelsFreeIndex)
+    }
+
+    func testStalledTranscriptConsumerReceivesFinalLossDiscontinuity() async throws {
+        let native = MockNativeLibrary(pushHandler: { _, index in
+            let time = Double(index) / 50
+            return Data("""
+                [{"type":"commit","words":[{"text":"質問","start":\(time),"end":\(time + 0.01)}]}]
+                """.utf8)
+        })
+        let provider = TinyASRSTTProvider(
+            assetLocator: StaticAssetLocator(availabilityValue: .ready(dummyAssetPaths)),
+            nativeLibrary: native
+        )
+        try await withTimeout(description: "fill and drain a stalled tinyASR transcript queue") {
+            let session = try await provider.createSession(generation: 1, localeIdentifier: "ja-JP")
+            let anchor = ContinuousClock().now
+            for index in 0..<80 {
+                try await session.append(.float32Mono(
+                    generation: 1, samples: [Float](repeating: 0, count: 320),
+                    streamTime: .milliseconds(index * 20), monotonicAnchor: anchor + .milliseconds(index * 20)
+                ))
+            }
+            try await session.finish()
+            var finals: [UInt64] = []
+            do {
+                for try await event in session.events where event.isFinal { finals.append(event.segmentID) }
+                XCTFail("An undeliverable final must terminate with discontinuity")
+            } catch let error as STTProviderError {
+                XCTAssertEqual(error, .discontinuity)
+            }
+            XCTAssertEqual(finals, (1...64).map(UInt64.init))
+        }
     }
 
     func testBoundedQueueOverflowThrowsRuntimeFailure() async throws {

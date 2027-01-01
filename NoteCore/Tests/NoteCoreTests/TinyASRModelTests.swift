@@ -524,11 +524,41 @@ final class TinyASRModelTests: XCTestCase {
         let active4 = await loadFailInstaller.activePointer()
         XCTAssertEqual(active4?.manifestVersion, "v1")
 
-        // 5) Staging directory recovery removes abandoned staging entries
-        let abandoned = root.appendingPathComponent("staging/abandoned-uuid", isDirectory: true)
-        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
+        // A marked staging directory belongs to an interrupted installer operation.
+        let staging = root.appendingPathComponent("staging", isDirectory: true)
+        let abandoned = staging.appendingPathComponent("tinyasr-install-" + UUID().uuidString)
+        let unrelated = staging.appendingPathComponent("tinyasr-install-" + UUID().uuidString)
+        let external = root.appendingPathComponent("external")
+        let sentinel = external.appendingPathComponent("sentinel")
+        let manager = FileManager.default
+        for directory in [abandoned, unrelated, external] {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try Data().write(to: abandoned.appendingPathComponent(".interview-note-helper-tinyasr"))
+        try Data([42]).write(to: sentinel)
+        try manager.createSymbolicLink(
+            at: staging.appendingPathComponent("tinyasr-install-" + UUID().uuidString),
+            withDestinationURL: external
+        )
         try await installer.recoverAbandonedStaging()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
+        XCTAssertFalse(manager.fileExists(atPath: abandoned.path))
+        XCTAssertTrue(manager.fileExists(atPath: unrelated.path))
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data([42]))
+
+        // A linked staging root must be rejected before enumerating even a marked child.
+        let externalOwned = external.appendingPathComponent("tinyasr-install-" + UUID().uuidString)
+        try manager.createDirectory(at: externalOwned, withIntermediateDirectories: false)
+        let externalMarker = externalOwned.appendingPathComponent(".interview-note-helper-tinyasr")
+        try Data().write(to: externalMarker)
+        try manager.removeItem(at: staging)
+        try manager.createSymbolicLink(at: staging, withDestinationURL: external)
+        do {
+            try await installer.recoverAbandonedStaging()
+            XCTFail("Linked staging root was accepted")
+        } catch is TinyASRModelInstallerError {
+            XCTAssertTrue(manager.fileExists(atPath: externalMarker.path))
+            XCTAssertEqual(try Data(contentsOf: sentinel), Data([42]))
+        }
     }
 
     // MARK: - Fallback Policy Tests

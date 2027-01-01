@@ -32,12 +32,13 @@ final class SystemAudioTests: XCTestCase {
         }
     }
 
-    private final class FakeCaptureSession: SystemAudioCaptureSession, @unchecked Sendable {
+    final class FakeCaptureSession: SystemAudioCaptureSession, @unchecked Sendable {
         let pcmChunks: AsyncStream<STTPCMChunk>
         let events: AsyncStream<AudioBridgeEvent>
 
         private let chunkContinuation: AsyncStream<STTPCMChunk>.Continuation
         private let eventContinuation: AsyncStream<AudioBridgeEvent>.Continuation
+        private let stopGate = OSAllocatedUnfairLock<AsyncStream<Void>?>(initialState: nil)
         private let stopCountLock = OSAllocatedUnfairLock<Int>(initialState: 0)
 
         init() {
@@ -72,14 +73,23 @@ final class SystemAudioTests: XCTestCase {
             eventContinuation.finish()
         }
 
+        func stallStop() -> AsyncStream<Void>.Continuation {
+            let (stream, release) = AsyncStream.makeStream(of: Void.self)
+            stopGate.withLock { $0 = stream }
+            return release
+        }
+
         func stop() async {
             stopCountLock.withLock { $0 += 1 }
+            if let gate = stopGate.withLock({ $0 }) {
+                for await _ in gate { break }
+            }
             chunkContinuation.finish()
             eventContinuation.finish()
         }
     }
 
-    private final class MockCaptureBackend: SystemAudioCaptureBackend, @unchecked Sendable {
+    final class MockCaptureBackend: SystemAudioCaptureBackend, @unchecked Sendable {
         struct State {
             var systemPermission: AudioPermissionCheckResult = .granted
             var systemRequestGranted: Bool = true
@@ -154,7 +164,7 @@ final class SystemAudioTests: XCTestCase {
         }
     }
 
-    private final class FakeSTTSession: STTSession, @unchecked Sendable {
+    final class FakeSTTSession: STTSession, @unchecked Sendable {
         struct State {
             var cancelCount: Int = 0
             var finishCount: Int = 0
@@ -223,7 +233,7 @@ final class SystemAudioTests: XCTestCase {
         }
     }
 
-    private final class MockSTTProvider: STTProvider, @unchecked Sendable {
+    final class MockSTTProvider: STTProvider, @unchecked Sendable {
         struct State {
             var readiness: STTReadiness = .ready
             var postPermissionReadiness: STTReadiness = .ready
@@ -878,6 +888,40 @@ final class SystemAudioTests: XCTestCase {
         try await stopService(service, generation: 2)
     }
 
+    func testStalledAudioEventConsumerReceivesTerminalDiscontinuity() async throws {
+        let capture = MockCaptureBackend()
+        let provider = MockSTTProvider()
+        let service = SystemAudioService(captureBackend: capture, provider: provider)
+        let stream = await service.start(generation: 1)
+        try await withTimeout(description: "overflow coordinator queue while consumer is stalled") {
+            while capture.session(for: 1) == nil {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let captureSession = try XCTUnwrap(capture.session(for: 1))
+            let session = try XCTUnwrap(provider.session(for: 1))
+            for index in 0..<80 {
+                session.send(STTTranscriptEvent(
+                    generation: 1,
+                    segmentID: UInt64(index + 1),
+                    range: .seconds(index * 3) ..< .seconds(index * 3 + 1),
+                    text: "文章\(index)です。",
+                    isFinal: true
+                ))
+            }
+            while captureSession.stopCount == 0 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        let events = try await collectAllEvents(from: stream, description: "terminal discontinuity")
+        XCTAssertEqual(events.last, .status(.failed(.discontinuity)))
+        XCTAssertFalse(events.contains { event in
+            if case .final = event { return true }
+            return false
+        })
+        try await stopService(service, generation: 2)
+    }
+
     func testUnexpectedStreamEndReportsCaptureFailureAndAllowsFreshRetry() async throws {
         let capture = MockCaptureBackend()
         let provider = MockSTTProvider(id: .apple)
@@ -893,19 +937,22 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(e2, .status(.listening))
 
         let session1 = try XCTUnwrap(capture.session(for: 1))
+        let release = session1.stallStop()
+        defer { release.finish() }
         session1.finishStreams()
 
         let e3 = try await reader1.next(description: "gen1 failed(.capture)")
         XCTAssertEqual(e3, .status(.failed(.capture)))
         let e4 = try await reader1.next(description: "gen1 end")
         XCTAssertNil(e4)
-        XCTAssertGreaterThanOrEqual(session1.stopCount, 1)
 
         // Retry with a fresh monotonically increasing generation succeeds.
         let stream2 = await service.start(generation: 2)
         let reader2 = BoundedStreamReader(stream2)
         let r1 = try await reader2.next(description: "gen2 checking")
         XCTAssertEqual(r1, .status(.checking))
+        XCTAssertNil(capture.session(for: 2))
+        release.finish()
         let r2Provider = try await reader2.next(description: "active provider")
         XCTAssertEqual(r2Provider, .providerSelected(.apple, fallbackReason: nil))
         let r2 = try await reader2.next(description: "gen2 listening")
@@ -939,6 +986,7 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(failed, .status(.failed(.analysis)))
         let ended = try await reader.next(description: "stream end")
         XCTAssertNil(ended)
+        try await stopService(service, generation: 2)
         XCTAssertGreaterThanOrEqual(captureSession.stopCount, 1)
         XCTAssertGreaterThanOrEqual(sttSession.cancelCount, 1)
     }
@@ -972,6 +1020,7 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(failed, .status(.failed(.analysis)))
         let ended = try await reader.next(description: "stream end after pcmPump failure")
         XCTAssertNil(ended)
+        try await stopService(service, generation: 2)
         XCTAssertGreaterThanOrEqual(captureSession.stopCount, 1)
         XCTAssertGreaterThanOrEqual(sttSession.cancelCount, 1)
     }
@@ -997,6 +1046,7 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(d3, .status(.failed(.discontinuity)))
         let d4 = try await reader.next(description: "stream end")
         XCTAssertNil(d4)
+        try await stopService(service, generation: 2)
         XCTAssertGreaterThanOrEqual(session.stopCount, 1)
     }
 
@@ -1095,6 +1145,7 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(p3, .status(.failed(.denied(.systemAudio))))
         let p4 = try await reader.next(description: "stream end")
         XCTAssertNil(p4)
+        try await stopService(service, generation: 2)
         XCTAssertGreaterThanOrEqual(session.stopCount, 1)
     }
 
@@ -1190,7 +1241,7 @@ final class SystemAudioTests: XCTestCase {
         }
     }
 
-    func testAudioInputBridgeReportsDiscontinuityOnLargeGapAndBackwardPTS() async throws {
+    func testAudioInputBridgeReportsDiscontinuityOnMissingAudioAndBackwardPTS() async throws {
         let format = try XCTUnwrap(
             AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
         )
@@ -1198,8 +1249,7 @@ final class SystemAudioTests: XCTestCase {
 
         let gapBridge = AudioInputBridge(
             generation: 1,
-            targetFormat: format,
-            configuration: AudioInputBridgeConfiguration(maxForwardGapSeconds: 0.5)
+            targetFormat: format
         )
         gapBridge.processPCMBuffer(
             buffer,
@@ -1208,7 +1258,7 @@ final class SystemAudioTests: XCTestCase {
         )
         gapBridge.processPCMBuffer(
             buffer,
-            presentationTime: CMTime(value: 32_000, timescale: 16_000),
+            presentationTime: CMTime(value: 12_800, timescale: 16_000),
             duration: CMTime(value: 1600, timescale: 16_000)
         )
 

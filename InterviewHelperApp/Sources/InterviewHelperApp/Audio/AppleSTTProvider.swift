@@ -302,7 +302,7 @@ final class AppleSTTSession: STTSession, @unchecked Sendable {
     private struct State {
         var phase: LifecyclePhase = .active
         var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
-        var eventContinuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation?
+        var eventContinuation: BoundedTranscriptQueue<STTTranscriptEvent>?
         var resultsTask: Task<Void, Never>?
     }
 
@@ -331,11 +331,8 @@ final class AppleSTTSession: STTSession, @unchecked Sendable {
         self.analyzer = analyzer
         self.teardown = teardown
 
-        let (eventStream, eventContinuation) = AsyncThrowingStream.makeStream(
-            of: STTTranscriptEvent.self,
-            bufferingPolicy: .unbounded
-        )
-        self.events = eventStream
+        let eventContinuation = BoundedTranscriptQueue<STTTranscriptEvent>()
+        self.events = eventContinuation.events
         self.lock = OSAllocatedUnfairLock(
             initialState: State(
                 phase: .active,
@@ -456,7 +453,7 @@ final class AppleSTTSession: STTSession, @unchecked Sendable {
             await resultsTask.value
         }
 
-        let eventContinuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lock.withLock { state in
+        let eventContinuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lock.withLock { state in
             state.phase = .closed
             state.resultsTask = nil
             let cont = state.eventContinuation
@@ -470,7 +467,7 @@ final class AppleSTTSession: STTSession, @unchecked Sendable {
         let snapshot: (
             shouldCancel: Bool,
             inputContinuation: AsyncStream<AnalyzerInput>.Continuation?,
-            eventContinuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation?,
+            eventContinuation: BoundedTranscriptQueue<STTTranscriptEvent>?,
             resultsTask: Task<Void, Never>?
         ) = lock.withLock { state in
             guard state.phase != .closed else {
@@ -502,15 +499,17 @@ final class AppleSTTSession: STTSession, @unchecked Sendable {
     // MARK: - Private Helpers
 
     private func yieldEvent(_ event: STTTranscriptEvent) {
-        let continuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lock.withLock { state in
+        let continuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lock.withLock { state in
             guard state.phase != .closed else { return nil }
             return state.eventContinuation
         }
-        continuation?.yield(event)
+        if continuation?.yield(event, previewID: event.isFinal ? nil : event.segmentID) == false {
+            continuation?.finish(throwing: STTProviderError.discontinuity)
+        }
     }
 
     private func finishEvents(throwing error: (any Error)?) {
-        let continuation: AsyncThrowingStream<STTTranscriptEvent, Error>.Continuation? = lock.withLock { state in
+        let continuation: BoundedTranscriptQueue<STTTranscriptEvent>? = lock.withLock { state in
             let cont = state.eventContinuation
             state.eventContinuation = nil
             return cont

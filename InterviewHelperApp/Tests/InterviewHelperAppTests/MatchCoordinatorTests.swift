@@ -192,6 +192,12 @@ final class MatchCoordinatorTests: XCTestCase {
         private var pendingMatches: [PendingMatch] = []
         private(set) var receivedRequests: [MatchRequest] = []
         private var immediateError: Error?
+        private var returnsMatchAfterCancellation = false
+        private(set) var resolvedMatchCount = 0
+
+        func allowLateMatchResult() {
+            returnsMatchAfterCancellation = true
+        }
 
         init(orderLog: CallOrderLog = CallOrderLog()) {
             self.orderLog = orderLog
@@ -250,13 +256,15 @@ final class MatchCoordinatorTests: XCTestCase {
                 PendingMatch(id: matchIndex, request: request, continuation: nil, bufferedResult: nil)
             )
 
-            return try await withTaskCancellationHandler {
+            let selection = try await withTaskCancellationHandler {
                 try await awaitMatchResult(at: matchIndex)
             } onCancel: {
                 Task {
                     await self.cancelMatch(at: matchIndex)
                 }
             }
+            resolvedMatchCount += 1
+            return selection
         }
 
         private func awaitMatchResult(at index: Int) async throws -> MatchSelection {
@@ -265,7 +273,7 @@ final class MatchCoordinatorTests: XCTestCase {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                if pendingMatches[index].wasCancelled {
+                if pendingMatches[index].wasCancelled && !returnsMatchAfterCancellation {
                     continuation.resume(throwing: CancellationError())
                 } else if let buffered = pendingMatches[index].bufferedResult {
                     pendingMatches[index].bufferedResult = nil
@@ -281,6 +289,7 @@ final class MatchCoordinatorTests: XCTestCase {
                 return
             }
             pendingMatches[index].wasCancelled = true
+            guard !returnsMatchAfterCancellation else { return }
             pendingMatches[index].bufferedResult = nil
             let cont = pendingMatches[index].continuation
             pendingMatches[index].continuation = nil
@@ -299,9 +308,9 @@ final class MatchCoordinatorTests: XCTestCase {
         }
 
         func resolveMatch(at index: Int, with selection: MatchSelection) {
-            guard index < pendingMatches.count, !pendingMatches[index].wasCancelled else {
-                return
-            }
+            guard index < pendingMatches.count,
+                  returnsMatchAfterCancellation || !pendingMatches[index].wasCancelled
+            else { return }
             if let cont = pendingMatches[index].continuation {
                 pendingMatches[index].continuation = nil
                 cont.resume(returning: selection)
@@ -797,7 +806,8 @@ final class MatchCoordinatorTests: XCTestCase {
         settings initialSettings: AppSettings = AppSettings(isTranscriptVisible: true, textSize: .small, cliPath: nil),
         clockStart: ContinuousClock.Instant = ContinuousClock().now,
         workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker(),
-        tinyASRModel: TinyASRModelProvisioning? = nil
+        tinyASRModel: TinyASRModelProvisioning? = nil,
+        audioOverride: (any InterviewAudioService)? = nil
     ) -> (
         coordinator: MatchCoordinator,
         transport: FakeACPTransport,
@@ -820,7 +830,7 @@ final class MatchCoordinatorTests: XCTestCase {
         let clock = ControlledMatchClock(start: clockStart)
         let coordinator = MatchCoordinator(
             transport: transport,
-            audio: audio,
+            audio: audioOverride ?? audio,
             store: store,
             settings: settings,
             picker: picker,
@@ -907,6 +917,62 @@ final class MatchCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.coordinator.lastRenderedState.activeTranscriptionProvider, .apple)
         XCTAssertEqual(h.settings.stored.transcriptionProvider, .tinyASR)
         await h.coordinator.shutdown()
+    }
+
+    @MainActor
+    func testFailureInvalidatesMatchAndClearsPreviewBeforeCaptureStops() async throws {
+        let start = ContinuousClock().now
+        let capture = SystemAudioTests.MockCaptureBackend()
+        let provider = SystemAudioTests.MockSTTProvider(id: .apple)
+        let audio = SystemAudioService(captureBackend: capture, provider: provider)
+        let h = makeHarness(clockStart: start, audioOverride: audio)
+        await h.transport.allowLateMatchResult()
+
+        h.coordinator.launch()
+        await waitUntil { await h.store.currentCallCount == 1 }
+        h.coordinator.send(.start)
+        await waitUntil { h.coordinator.lastRenderedState.activeTranscriptionProvider == .apple }
+
+        let captureSession = try XCTUnwrap(capture.session(for: 1))
+        let session = try XCTUnwrap(provider.session(for: 1))
+        let release = captureSession.stallStop()
+        defer { release.finish() }
+
+        let speech = Duration.zero..<Duration.seconds(1)
+        captureSession.sendEvent(.activity(range: speech, isSpeechActive: true, observedAt: start))
+        captureSession.sendEvent(.activity(
+            range: .seconds(1) ..< .seconds(2), isSpeechActive: false, observedAt: start + .seconds(1)
+        ))
+        session.send(STTTranscriptEvent(
+            generation: 1, segmentID: 1, range: speech,
+            text: "月面図書館ではどんな工夫をしましたか？", isFinal: true
+        ))
+        await waitUntil { await h.transport.pendingMatchCount() == 1 }
+
+        let preview = "次の質問です"
+        session.send(STTTranscriptEvent(
+            generation: 1, segmentID: 2, range: .seconds(2) ..< .seconds(3),
+            text: preview, isFinal: false
+        ))
+        await waitUntil { h.coordinator.lastRenderedState.content == .empty(transcript: preview, noHit: false) }
+
+        captureSession.sendEvent(.failure(.capture))
+        await waitUntil { captureSession.stopCount == 1 && !h.coordinator.lastRenderedState.isRunning }
+        XCTAssertEqual(h.coordinator.lastRenderedState.content, .empty(transcript: nil, noHit: false))
+        XCTAssertEqual(session.cancelCount, 0)
+
+        await waitUntil { await h.transport.wasMatchCancelled(at: 0) }
+        let lateSelection = try makeSelection(matched: "n001", alternatives: ["n004"])
+        await h.transport.resolveMatch(at: 0, with: lateSelection)
+        await waitUntil { await h.transport.resolvedMatchCount == 1 }
+        h.coordinator.send(.shortcut(.openSearch))
+        h.coordinator.send(.queryChanged("水分センサー"))
+        await waitUntil { h.coordinator.lastRenderedState.search?.results.first?.id == NoteID(rawValue: "n002") }
+        XCTAssertNil(h.coordinator.lastRenderedState.content.display)
+        XCTAssertEqual(session.cancelCount, 0)
+
+        release.finish()
+        await waitUntil { session.cancelCount == 1 }
     }
 
     @MainActor
