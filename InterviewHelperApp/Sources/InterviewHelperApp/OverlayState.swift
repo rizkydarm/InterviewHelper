@@ -94,6 +94,8 @@ struct OverlayState: Sendable, Equatable {
     let tinyASRDownloadProgress: Double?
     let tinyASRDownloadSizeBytes: Int64?
     let tinyASRCanDelete: Bool
+    let tinyASRCanDownload: Bool
+    let canRetryWithApple: Bool
 
     init(
         content: OverlayContent,
@@ -110,7 +112,9 @@ struct OverlayState: Sendable, Equatable {
         tinyASRModelStatus: String? = nil,
         tinyASRDownloadProgress: Double? = nil,
         tinyASRDownloadSizeBytes: Int64? = nil,
-        tinyASRCanDelete: Bool = false
+        tinyASRCanDelete: Bool = false,
+        tinyASRCanDownload: Bool = false,
+        canRetryWithApple: Bool = false
     ) {
         self.content = content
         self.search = search
@@ -127,6 +131,8 @@ struct OverlayState: Sendable, Equatable {
         self.tinyASRDownloadProgress = tinyASRDownloadProgress
         self.tinyASRDownloadSizeBytes = tinyASRDownloadSizeBytes
         self.tinyASRCanDelete = tinyASRCanDelete
+        self.tinyASRCanDownload = tinyASRCanDownload
+        self.canRetryWithApple = canRetryWithApple
     }
 
     static let empty = OverlayState(
@@ -205,6 +211,7 @@ enum OverlayAction: Sendable, Equatable {
     case shortcut(HotkeyAction), start, stop, importNotes, chooseCLI, resetCLI
     case setTranscriptVisible(Bool), setTextSize(OverlayTextSize)
     case setTranscriptionProvider(TranscriptionProviderKind)
+    case retryWithApple
     case downloadTinyASRModel, deleteTinyASRModel
     case queryChanged(String), chooseResult(version: UInt64, id: NoteID)
 }

@@ -88,12 +88,16 @@ struct OverlayMenuContent: View {
 
             Text("Changes apply at next session start.")
 
-            if let active = coordinator.activeTranscriptionProvider,
-               let fallbackReason = coordinator.transcriptionFallbackReason,
-               !fallbackReason.isEmpty {
-                Divider()
-                Text("Active: \(active.displayName) (fallback)")
-                Text(fallbackReason)
+            if let active = coordinator.activeTranscriptionProvider {
+                Text("Active provider: \(active.displayName)")
+            }
+            if let reason = coordinator.transcriptionFallbackReason {
+                Text(reason)
+            }
+            if coordinator.state.canRetryWithApple {
+                Button("Retry with Apple") {
+                    coordinator.send(.retryWithApple)
+                }
             }
 
             Divider()
@@ -116,7 +120,7 @@ struct OverlayMenuContent: View {
             Button("Download tinyASR Model") {
                 coordinator.send(.downloadTinyASRModel)
             }
-            .disabled(coordinator.tinyASRDownloadProgress != nil)
+            .disabled(!coordinator.state.tinyASRCanDownload)
 
             Button("Delete tinyASR Model") {
                 coordinator.send(.deleteTinyASRModel)

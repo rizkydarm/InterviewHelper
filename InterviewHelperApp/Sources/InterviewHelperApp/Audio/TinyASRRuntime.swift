@@ -32,12 +32,16 @@ protocol TinyASRAssetLocator: Sendable {
 struct FileSystemTinyASRAssetLocator: TinyASRAssetLocator {
     private let resolvePaths: @Sendable (String) -> TinyASRAssetPaths?
 
-    init(paths: TinyASRAssetPaths? = nil) {
+    private let missingReason: String?
+
+    init(paths: TinyASRAssetPaths? = nil, missingReason: String? = nil) {
         self.resolvePaths = { _ in paths }
+        self.missingReason = missingReason
     }
 
     init(resolvePaths: @escaping @Sendable (String) -> TinyASRAssetPaths?) {
         self.resolvePaths = resolvePaths
+        self.missingReason = nil
     }
 
     func availability(for localeIdentifier: String) async -> TinyASRAssetAvailability {
@@ -45,7 +49,7 @@ struct FileSystemTinyASRAssetLocator: TinyASRAssetLocator {
             return .missing
         }
         guard let paths = resolvePaths(localeIdentifier) else {
-            return .missing
+            return missingReason.map { .invalid(reason: $0) } ?? .missing
         }
         let fm = FileManager.default
         let asrPath = paths.asrModelURL.path

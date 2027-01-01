@@ -392,7 +392,7 @@ final class OverlayCoordinator: OverlaySurface {
             }
         case .setTranscriptionProvider(let provider):
             render(copyState(transcriptionProvider: provider))
-        case .start, .stop, .importNotes, .chooseCLI, .resetCLI, .downloadTinyASRModel, .deleteTinyASRModel:
+        case .start, .retryWithApple, .stop, .importNotes, .chooseCLI, .resetCLI, .downloadTinyASRModel, .deleteTinyASRModel:
             break
         }
     }
@@ -490,7 +490,9 @@ final class OverlayCoordinator: OverlaySurface {
             tinyASRModelStatus: state.tinyASRModelStatus,
             tinyASRDownloadProgress: state.tinyASRDownloadProgress,
             tinyASRDownloadSizeBytes: state.tinyASRDownloadSizeBytes,
-            tinyASRCanDelete: state.tinyASRCanDelete
+            tinyASRCanDelete: state.tinyASRCanDelete,
+            tinyASRCanDownload: state.tinyASRCanDownload,
+            canRetryWithApple: state.canRetryWithApple
         )
     }
 

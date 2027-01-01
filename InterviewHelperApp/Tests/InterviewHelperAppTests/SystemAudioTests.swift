@@ -584,6 +584,8 @@ final class SystemAudioTests: XCTestCase {
         let first = try await reader.next(description: "checking")
         XCTAssertEqual(first, .status(.checking))
 
+        let secondProvider = try await reader.next(description: "active provider")
+        XCTAssertEqual(secondProvider, .providerSelected(.apple, fallbackReason: nil))
         let second = try await reader.next(description: "listening")
         XCTAssertEqual(second, .status(.listening))
 
@@ -685,6 +687,8 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(s2, .status(.needsPermission(.systemAudio)))
         let s3 = try await reader.next(description: "checking after grant")
         XCTAssertEqual(s3, .status(.checking))
+        let s4Provider = try await reader.next(description: "active provider")
+        XCTAssertEqual(s4Provider, .providerSelected(.apple, fallbackReason: nil))
         let s4 = try await reader.next(description: "listening")
         XCTAssertEqual(s4, .status(.listening))
 
@@ -735,6 +739,8 @@ final class SystemAudioTests: XCTestCase {
         XCTAssertEqual(a4, .status(.downloading(fraction: 0.25)))
         let a5 = try await reader.next(description: "downloading 1.0")
         XCTAssertEqual(a5, .status(.downloading(fraction: 1.0)))
+        let a6Provider = try await reader.next(description: "active provider")
+        XCTAssertEqual(a6Provider, .providerSelected(.apple, fallbackReason: nil))
         let a6 = try await reader.next(description: "listening")
         XCTAssertEqual(a6, .status(.listening))
         XCTAssertEqual(provider.installCount, 1)
@@ -796,14 +802,17 @@ final class SystemAudioTests: XCTestCase {
         }
         let service = SystemAudioService(
             captureBackend: capture,
-            provider: tinyASR,
-            fallbackProvider: apple
+            providerSelector: { apple },
+            fallbackProvider: apple,
+            experimentalProvider: tinyASR
         )
 
-        let stream = await service.start(generation: 1)
+        let stream = await service.start(generation: 1, provider: .tinyASR)
         let reader = BoundedStreamReader(stream)
         let s1 = try await reader.next(description: "checking")
         XCTAssertEqual(s1, .status(.checking))
+        let s2Provider = try await reader.next(description: "active provider")
+        XCTAssertEqual(s2Provider, .providerSelected(.apple, fallbackReason: "tinyASR Japanese model is not installed."))
         let s2 = try await reader.next(description: "listening")
         XCTAssertEqual(s2, .status(.listening))
 
@@ -836,7 +845,11 @@ final class SystemAudioTests: XCTestCase {
 
         let stream = await service.start(generation: 1)
         let events = try await collectAllEvents(from: stream)
-        XCTAssertEqual(events, [.status(.checking), .status(.needsAssets), .status(.failed(.assets))])
+        XCTAssertEqual(events, [
+            .status(.checking),
+            .providerUnavailable(reason: "Download the tinyASR Japanese model in Transcription settings."),
+            .status(.failed(.assets)),
+        ])
         XCTAssertEqual(apple.installCount, 0)
         XCTAssertEqual(tinyASR.installCount, 0)
     }
@@ -852,6 +865,8 @@ final class SystemAudioTests: XCTestCase {
         let stream = await service.start(generation: 1)
         let reader = BoundedStreamReader(stream)
         _ = try await reader.next(description: "checking")
+        let listeningProvider = try await reader.next(description: "active provider")
+        XCTAssertEqual(listeningProvider, .providerSelected(.tinyASR, fallbackReason: nil))
         let listening = try await reader.next(description: "listening")
         XCTAssertEqual(listening, .status(.listening))
 
@@ -872,6 +887,8 @@ final class SystemAudioTests: XCTestCase {
         let reader1 = BoundedStreamReader(stream1)
         let e1 = try await reader1.next(description: "gen1 checking")
         XCTAssertEqual(e1, .status(.checking))
+        let e2Provider = try await reader1.next(description: "active provider")
+        XCTAssertEqual(e2Provider, .providerSelected(.apple, fallbackReason: nil))
         let e2 = try await reader1.next(description: "gen1 listening")
         XCTAssertEqual(e2, .status(.listening))
 
@@ -889,6 +906,8 @@ final class SystemAudioTests: XCTestCase {
         let reader2 = BoundedStreamReader(stream2)
         let r1 = try await reader2.next(description: "gen2 checking")
         XCTAssertEqual(r1, .status(.checking))
+        let r2Provider = try await reader2.next(description: "active provider")
+        XCTAssertEqual(r2Provider, .providerSelected(.apple, fallbackReason: nil))
         let r2 = try await reader2.next(description: "gen2 listening")
         XCTAssertEqual(r2, .status(.listening))
 
@@ -907,6 +926,8 @@ final class SystemAudioTests: XCTestCase {
         let stream = await service.start(generation: 1)
         let reader = BoundedStreamReader(stream)
         _ = try await reader.next(description: "checking")
+        let listeningProvider = try await reader.next(description: "active provider")
+        XCTAssertEqual(listeningProvider, .providerSelected(.tinyASR, fallbackReason: nil))
         let listening = try await reader.next(description: "listening")
         XCTAssertEqual(listening, .status(.listening))
 
@@ -930,6 +951,8 @@ final class SystemAudioTests: XCTestCase {
         let stream = await service.start(generation: 1)
         let reader = BoundedStreamReader(stream)
         _ = try await reader.next(description: "checking")
+        let listeningProvider = try await reader.next(description: "active provider")
+        XCTAssertEqual(listeningProvider, .providerSelected(.tinyASR, fallbackReason: nil))
         let listening = try await reader.next(description: "listening")
         XCTAssertEqual(listening, .status(.listening))
 
@@ -962,6 +985,8 @@ final class SystemAudioTests: XCTestCase {
         let reader = BoundedStreamReader(stream)
         let d1 = try await reader.next(description: "checking")
         XCTAssertEqual(d1, .status(.checking))
+        let d2Provider = try await reader.next(description: "active provider")
+        XCTAssertEqual(d2Provider, .providerSelected(.apple, fallbackReason: nil))
         let d2 = try await reader.next(description: "listening")
         XCTAssertEqual(d2, .status(.listening))
 
@@ -984,6 +1009,8 @@ final class SystemAudioTests: XCTestCase {
         let reader1 = BoundedStreamReader(stream1)
         let g1 = try await reader1.next(description: "gen5 checking")
         XCTAssertEqual(g1, .status(.checking))
+        let g2Provider = try await reader1.next(description: "active provider")
+        XCTAssertEqual(g2Provider, .providerSelected(.apple, fallbackReason: nil))
         let g2 = try await reader1.next(description: "gen5 listening")
         XCTAssertEqual(g2, .status(.listening))
         let stt1 = try XCTUnwrap(provider.session(for: 5))
@@ -1015,6 +1042,8 @@ final class SystemAudioTests: XCTestCase {
         let reader2 = BoundedStreamReader(stream2)
         let g6 = try await reader2.next(description: "gen6 checking")
         XCTAssertEqual(g6, .status(.checking))
+        let g7Provider = try await reader2.next(description: "active provider")
+        XCTAssertEqual(g7Provider, .providerSelected(.apple, fallbackReason: nil))
         let g7 = try await reader2.next(description: "gen6 listening")
         XCTAssertEqual(g7, .status(.listening))
 
@@ -1054,6 +1083,8 @@ final class SystemAudioTests: XCTestCase {
         let reader = BoundedStreamReader(stream)
         let p1 = try await reader.next(description: "checking")
         XCTAssertEqual(p1, .status(.checking))
+        let p2Provider = try await reader.next(description: "active provider")
+        XCTAssertEqual(p2Provider, .providerSelected(.apple, fallbackReason: nil))
         let p2 = try await reader.next(description: "listening")
         XCTAssertEqual(p2, .status(.listening))
 
@@ -1252,6 +1283,7 @@ final class SystemAudioTests: XCTestCase {
         let stream = await service.start(generation: 1)
         let reader = BoundedStreamReader(stream)
         _ = try await reader.next(description: "checking")
+        _ = try await reader.next(description: "active provider")
         _ = try await reader.next(description: "listening")
 
         let captureSession = try XCTUnwrap(capture.session(for: 1))
@@ -1328,6 +1360,7 @@ final class SystemAudioTests: XCTestCase {
         let stream1 = await service.start(generation: 1)
         let reader1 = BoundedStreamReader(stream1)
         _ = try await reader1.next(description: "gen1 checking")
+        _ = try await reader1.next(description: "active provider")
         _ = try await reader1.next(description: "gen1 listening")
         weak var weakCapture1 = capture.session(for: 1)
         weak var weakSTT1 = provider.session(for: 1)
@@ -1337,6 +1370,7 @@ final class SystemAudioTests: XCTestCase {
         let stream2 = await service.start(generation: 2)
         let reader2 = BoundedStreamReader(stream2)
         _ = try await reader2.next(description: "gen2 checking")
+        _ = try await reader2.next(description: "active provider")
         _ = try await reader2.next(description: "gen2 listening")
         weak var weakCapture2 = capture.session(for: 2)
 
@@ -1393,6 +1427,8 @@ final class SystemAudioTests: XCTestCase {
         let reader4 = BoundedStreamReader(stream4)
         let r1 = try await reader4.next(description: "gen4 checking")
         XCTAssertEqual(r1, .status(.checking))
+        let r2Provider = try await reader4.next(description: "active provider")
+        XCTAssertEqual(r2Provider, .providerSelected(.apple, fallbackReason: nil))
         let r2 = try await reader4.next(description: "gen4 listening")
         XCTAssertEqual(r2, .status(.listening))
 

@@ -160,6 +160,7 @@ actor SystemAudioService: InterviewAudioService {
 
     private let captureBackend: any SystemAudioCaptureBackend
     private let providerSelector: @Sendable () -> any STTProvider
+    private let experimentalProvider: (any STTProvider)?
     private let fallbackProvider: (any STTProvider)?
     private let localeIdentifier: String
     private let detectorConfiguration: QuestionDetector.Configuration
@@ -172,11 +173,12 @@ actor SystemAudioService: InterviewAudioService {
     private(set) var activeProviderID: STTProviderID?
     private(set) var activeFallbackInfo: STTProviderFallbackInfo?
 
-    init() {
+    init(experimentalProvider: (any STTProvider)? = nil) {
         let appleProvider = AppleSTTProvider()
         self.captureBackend = LiveScreenCaptureBackend()
         self.providerSelector = { appleProvider }
-        self.fallbackProvider = nil
+        self.experimentalProvider = experimentalProvider
+        self.fallbackProvider = experimentalProvider == nil ? nil : appleProvider
         self.localeIdentifier = Self.defaultLocaleIdentifier
         self.detectorConfiguration = QuestionDetector.Configuration()
         self.clock = SystemAudioClock()
@@ -186,12 +188,14 @@ actor SystemAudioService: InterviewAudioService {
         captureBackend: any SystemAudioCaptureBackend = LiveScreenCaptureBackend(),
         providerSelector: @escaping @Sendable () -> any STTProvider,
         fallbackProvider: (any STTProvider)? = nil,
+        experimentalProvider: (any STTProvider)? = nil,
         localeIdentifier: String = "ja-JP",
         detectorConfiguration: QuestionDetector.Configuration = QuestionDetector.Configuration(),
         clock: any AudioPipelineClock = SystemAudioClock()
     ) {
         self.captureBackend = captureBackend
         self.providerSelector = providerSelector
+        self.experimentalProvider = experimentalProvider
         self.fallbackProvider = fallbackProvider
         self.localeIdentifier = localeIdentifier
         self.detectorConfiguration = detectorConfiguration
@@ -217,6 +221,10 @@ actor SystemAudioService: InterviewAudioService {
     }
 
     func start(generation: UInt64) -> AsyncStream<AudioEvent> {
+        start(generation: generation, provider: .apple)
+    }
+
+    func start(generation: UInt64, provider: TranscriptionProviderKind) -> AsyncStream<AudioEvent> {
         guard generation > highestGeneration else {
             return AsyncStream { continuation in
                 continuation.finish()
@@ -254,10 +262,12 @@ actor SystemAudioService: InterviewAudioService {
             runTask: nil
         )
 
+        let primaryProvider = (provider == .tinyASR ? experimentalProvider : nil) ?? providerSelector()
         let runTask = Task { [weak self] in
             _ = await self?.runSession(
                 generation: generation,
                 sink: sink,
+                primaryProvider: primaryProvider,
                 priorTeardown: priorTeardown
             )
         }
@@ -438,6 +448,7 @@ actor SystemAudioService: InterviewAudioService {
     private func runSession(
         generation: UInt64,
         sink: GenerationEventSink,
+        primaryProvider: any STTProvider,
         priorTeardown: Task<Void, Never>?
     ) async {
         if let priorTeardown {
@@ -473,7 +484,6 @@ actor SystemAudioService: InterviewAudioService {
         }
 
         // 2. Resolve STT provider readiness and create a fresh generation-scoped STTSession.
-        let primaryProvider = providerSelector()
         let preparedSession: (session: any STTSession, fallbackInfo: STTProviderFallbackInfo?)
         do {
             preparedSession = try await prepareSTTSession(
@@ -613,6 +623,7 @@ actor SystemAudioService: InterviewAudioService {
         activeSession?.pcmPumpTask = pcmPumpTask
         activeSession?.activityTask = activityTask
         activeSession?.transcriptTask = transcriptTask
+        sink.emitEvent(.providerSelected(sttSession.providerID, fallbackReason: preparedSession.fallbackInfo?.reason))
         sink.emitStatus(.listening)
     }
 
@@ -655,6 +666,7 @@ actor SystemAudioService: InterviewAudioService {
                 ) {
                     return fallbackSession
                 }
+                sink.emitEvent(.providerUnavailable(reason: "tinyASR could not initialize. Retry or repair the model in Transcription settings."))
                 throw error
             }
 
@@ -666,7 +678,7 @@ actor SystemAudioService: InterviewAudioService {
             ) {
                 return fallbackSession
             }
-            sink.emitStatus(.needsAssets)
+            sink.emitEvent(.providerUnavailable(reason: "Download the tinyASR Japanese model in Transcription settings."))
             throw AudioFailure.assets
 
         case .assetsInvalid(let reason):
@@ -677,6 +689,7 @@ actor SystemAudioService: InterviewAudioService {
             ) {
                 return fallbackSession
             }
+            sink.emitEvent(.providerUnavailable(reason: reason))
             throw AudioFailure.assets
 
         case .unsupportedLocale:
