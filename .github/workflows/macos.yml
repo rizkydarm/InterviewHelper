@@ -291,7 +291,11 @@ jobs:
           fi
           test "${PLIST_EXEC}" = "InterviewHelperApp"
           test "${PLIST_BUNDLE_ID}" = "com.rizkydarm.InterviewNoteHelper"
-          test "${PLIST_UIELEMENT}" = "true"
+          test "${PLIST_UIELEMENT}" = "false"
+          ICON_FILE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "${PLIST_PATH}")"
+          test "${ICON_FILE}" = "AppIcon.icns"
+          cp "InterviewHelperApp/Resources/${ICON_FILE}" "${APP_DIR}/Contents/Resources/${ICON_FILE}"
+          test -s "${APP_DIR}/Contents/Resources/${ICON_FILE}"
 
           cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
           chmod +x "${APP_DIR}/Contents/MacOS/InterviewHelperApp"
@@ -331,6 +335,7 @@ jobs:
           codesign --verify --strict --verbose=2 "${VERIFY_DIR}/InterviewNoteHelper.app"
           test -s "${VERIFY_DIR}/InterviewNoteHelper.app/Contents/Resources/THIRD_PARTY_NOTICES.md"
           CONTENTS="${VERIFY_DIR}/InterviewNoteHelper.app/Contents"
+          cmp InterviewHelperApp/Resources/AppIcon.icns "${CONTENTS}/Resources/AppIcon.icns"
           cmp InterviewHelperApp/Resources/TinyASRModelManifest.json "${CONTENTS}/Resources/TinyASRModelManifest.json"
           lipo "${CONTENTS}/MacOS/InterviewHelperApp" -verify_arch arm64
           UNZIP_MINOS="$(xcrun vtool -arch arm64 -show-build "${CONTENTS}/MacOS/InterviewHelperApp" | awk '$1=="minos"{print $2}')"

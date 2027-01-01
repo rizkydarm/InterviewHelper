@@ -5,6 +5,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let coordinator: OverlayCoordinator
     let matchCoordinator: MatchCoordinator
 
+    weak var dashboardWindow: NSWindow?
+    var openDashboardWindow: (() -> Void)?
+
     private var isTerminating = false
     private var hasCompletedShutdown = false
 
@@ -32,13 +35,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        NSApplication.shared.setActivationPolicy(.accessory)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        matchCoordinator.launch()
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApplication.shared.setActivationPolicy(.accessory)
-        matchCoordinator.launch()
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        showDashboard()
+        return false
+    }
+
+    func showDashboard(openWindow: (() -> Void)? = nil) {
+        NSApp.activate()
+        if let dashboardWindow, dashboardWindow.isVisible || dashboardWindow.isMiniaturized {
+            dashboardWindow.deminiaturize(nil)
+            dashboardWindow.makeKeyAndOrderFront(nil)
+        } else {
+            (openWindow ?? openDashboardWindow)?()
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

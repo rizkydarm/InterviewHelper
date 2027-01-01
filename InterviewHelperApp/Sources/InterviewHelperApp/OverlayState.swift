@@ -87,6 +87,7 @@ struct OverlayState: Sendable, Equatable {
     let audioStatus: String?
     let acpStatus: String?
     let importMessages: [String]
+    let noteCount: Int
     let transcriptionProvider: TranscriptionProviderKind
     let activeTranscriptionProvider: TranscriptionProviderKind?
     let transcriptionFallbackReason: String?
@@ -106,6 +107,7 @@ struct OverlayState: Sendable, Equatable {
         audioStatus: String?,
         acpStatus: String?,
         importMessages: [String],
+        noteCount: Int = 0,
         transcriptionProvider: TranscriptionProviderKind = .apple,
         activeTranscriptionProvider: TranscriptionProviderKind? = nil,
         transcriptionFallbackReason: String? = nil,
@@ -124,6 +126,7 @@ struct OverlayState: Sendable, Equatable {
         self.audioStatus = audioStatus
         self.acpStatus = acpStatus
         self.importMessages = importMessages
+        self.noteCount = noteCount
         self.transcriptionProvider = transcriptionProvider
         self.activeTranscriptionProvider = activeTranscriptionProvider
         self.transcriptionFallbackReason = transcriptionFallbackReason
