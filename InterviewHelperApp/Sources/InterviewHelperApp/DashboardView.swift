@@ -4,6 +4,10 @@ import SwiftUI
 
 struct DashboardView: View {
     let coordinator: OverlayCoordinator
+    var history: InterviewHistory? = nil
+    var agyConnection: AgyConnection? = nil
+    var recheckAgy: () -> Void = {}
+    @AppStorage(AgyEffort.preferenceKey) private var effort = AgyEffort.medium
 
     private var state: OverlayState { coordinator.state }
 
@@ -11,6 +15,9 @@ struct DashboardView: View {
         Form {
             Section("Interview Mode") {
                 LabeledContent("Session", value: state.isRunning ? "Running" : "Stopped")
+                if let history, state.isRunning {
+                    LabeledContent("History", value: history.captureStatus)
+                }
                 if let status = state.audioStatus {
                     LabeledContent("Audio", value: status)
                 }
@@ -91,6 +98,18 @@ struct DashboardView: View {
                     ForEach(OverlayTextSize.allCases) { size in
                         Text(size.menuTitle).tag(size)
                     }
+                }
+                Picker("agy effort", selection: $effort) {
+                    ForEach(AgyEffort.allCases, id: \.self) { effort in
+                        Text(effort.rawValue).tag(effort)
+                    }
+                }
+                .onChange(of: effort) { recheckAgy() }
+                Text("Model: \(effort.modelID). Applies at next ACP connection or cleanup.")
+                    .foregroundStyle(.secondary)
+                if let agyConnection {
+                    AgyConnectionLabel(state: agyConnection.state)
+                    Button("Recheck agy Connection", action: recheckAgy)
                 }
                 if let status = state.acpStatus {
                     LabeledContent("agy CLI", value: status)

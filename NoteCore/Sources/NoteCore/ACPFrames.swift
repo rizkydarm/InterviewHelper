@@ -6,9 +6,37 @@ public enum ACPProtocolConstants: Sendable, Equatable {
     }
 
     public static let protocolVersion: Int = 1
+    public static let heliumHighModelID: String = "gemini-helium-high"
     public static let requiredModelID: String = "gemini-helium-medium"
+    public static let heliumLowModelID: String = "gemini-helium-low"
     public static let defaultMaxFrameBytes: Int = 256 * 1024
     public static let defaultMaxResponseBytes: Int = 64 * 1024
+}
+
+public enum AgyEffort: String, CaseIterable, Sendable, Equatable, Identifiable {
+    public static let preferenceKey = "agyEffort"
+
+    case high = "High"
+    case medium = "Medium"
+    case low = "Low"
+
+    public var id: String { rawValue }
+
+    public static func saved(from defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .medium
+    }
+
+    public static var saved: Self {
+        saved(from: .standard)
+    }
+
+    public var modelID: String {
+        switch self {
+        case .high: ACPProtocolConstants.heliumHighModelID
+        case .medium: ACPProtocolConstants.requiredModelID
+        case .low: ACPProtocolConstants.heliumLowModelID
+        }
+    }
 }
 
 public enum ACPRPCID: Hashable, Sendable {

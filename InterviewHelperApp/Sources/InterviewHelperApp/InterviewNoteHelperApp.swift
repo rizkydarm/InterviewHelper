@@ -7,9 +7,25 @@ struct InterviewNoteHelperApp: App {
 
     static let dashboardID = "dashboard"
 
+    private func recheckAgy() {
+        appDelegate.agyConnection.check(cliPath: appDelegate.matchCoordinator.historyCLIPath)
+    }
+
     var body: some Scene {
         WindowGroup("InterviewNoteHelper", id: Self.dashboardID) {
-            DashboardView(coordinator: appDelegate.coordinator)
+            TabView {
+                DashboardView(
+                    coordinator: appDelegate.coordinator,
+                    history: appDelegate.history,
+                    agyConnection: appDelegate.agyConnection,
+                    recheckAgy: recheckAgy
+                )
+                    .tabItem { Label("Dashboard", systemImage: "rectangle.grid.2x2") }
+                HistoryView(history: appDelegate.history) {
+                    appDelegate.matchCoordinator.historyCLIPath
+                }
+                .tabItem { Label("History", systemImage: "clock") }
+            }
                 .background(DashboardWindowReference(appDelegate: appDelegate))
         }
         .defaultSize(width: 560, height: 660)
@@ -18,7 +34,11 @@ struct InterviewNoteHelperApp: App {
         }
 
         MenuBarExtra("InterviewNoteHelper", systemImage: "text.quote") {
-            OverlayMenuContent(coordinator: appDelegate.coordinator) { openWindow in
+            OverlayMenuContent(
+                coordinator: appDelegate.coordinator,
+                agyConnection: appDelegate.agyConnection,
+                recheckAgy: recheckAgy
+            ) { openWindow in
                 appDelegate.showDashboard {
                     openWindow(id: Self.dashboardID)
                 }

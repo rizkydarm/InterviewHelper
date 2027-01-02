@@ -4,6 +4,26 @@ import Foundation
 public struct TranscriptSegment: Sendable, Equatable {
     public let text: String
     public let range: Range<Duration>
+    public private(set) var acceptanceSequence: UInt64?
+    public private(set) var replaces: [UInt64] = []
+    public private(set) var questionMembers: [UInt64] = []
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.range == rhs.range
+    }
+
+    fileprivate func accepted(sequence: UInt64, replacing old: [UInt64]) -> Self {
+        var copy = self
+        copy.acceptanceSequence = sequence
+        copy.replaces = old
+        return copy
+    }
+
+    fileprivate func withQuestionMembers(_ sequences: [UInt64]) -> Self {
+        var copy = self
+        copy.questionMembers = sequences
+        return copy
+    }
 
     public init(text: String, range: Range<Duration>) {
         self.text = text
@@ -113,6 +133,7 @@ public struct QuestionDetector: Sendable {
         var range: Range<Duration>
         var fullFingerprint: TextFingerprint
         var parts: [RangeFingerprint]
+        var members: [UInt64]
         var successorLowerBound: Duration? = nil
     }
 
@@ -123,6 +144,7 @@ public struct QuestionDetector: Sendable {
 
     public let configuration: Configuration
 
+    private var acceptedCount: UInt64 = 0
     private var pendingUtterances: [PendingUtterance] = []
     private var closedUtteranceStarts: [Duration] = []
     private var latestAudioTime: Duration?
@@ -134,6 +156,7 @@ public struct QuestionDetector: Sendable {
     }
 
     public mutating func reset() {
+        acceptedCount = 0
         pendingUtterances.removeAll(keepingCapacity: false)
         closedUtteranceStarts.removeAll(keepingCapacity: false)
         latestAudioTime = nil
@@ -252,18 +275,24 @@ public struct QuestionDetector: Sendable {
             return FinalIngestOutcome(acceptedSegment: nil, detectedQuestion: nil)
         }
 
-        let accepted = integrateFinal(
+        let sequence = acceptedCount + 1
+        let replacements = integrateFinal(
             segment,
             normalized: normalized,
             fingerprint: fingerprint,
-            incomingRecord: incomingRecord
+            incomingRecord: incomingRecord,
+            sequence: sequence
         )
-        guard accepted else {
+        guard let replacements else {
             return FinalIngestOutcome(acceptedSegment: nil, detectedQuestion: nil)
         }
 
+        acceptedCount = sequence
         let detected = evaluateNextPending(at: now)
-        return FinalIngestOutcome(acceptedSegment: segment, detectedQuestion: detected)
+        return FinalIngestOutcome(
+            acceptedSegment: segment.accepted(sequence: sequence, replacing: replacements),
+            detectedQuestion: detected
+        )
     }
 
     /// Recognize Japanese question punctuation and common interview question/prompt endings.
@@ -470,8 +499,9 @@ public struct QuestionDetector: Sendable {
         _ segment: TranscriptSegment,
         normalized: String,
         fingerprint: TextFingerprint,
-        incomingRecord: RangeFingerprint
-    ) -> Bool {
+        incomingRecord: RangeFingerprint,
+        sequence: UInt64
+    ) -> [UInt64]? {
         // 1. Superset or equal-range refinement covering one or more existing pending utterances.
         let coveredIndices = pendingUtterances.indices.filter { idx in
             let existing = pendingUtterances[idx]
@@ -490,6 +520,7 @@ public struct QuestionDetector: Sendable {
                 }
             }
             inheritedParts.append(incomingRecord)
+            let replaced = coveredIndices.flatMap { pendingUtterances[$0].members }
             for idx in coveredIndices.reversed() {
                 pendingUtterances.remove(at: idx)
             }
@@ -499,10 +530,11 @@ public struct QuestionDetector: Sendable {
                     range: segment.range,
                     fullFingerprint: fingerprint,
                     parts: inheritedParts,
+                    members: [sequence],
                     successorLowerBound: inheritedSuccessorBound
                 )
             )
-            return true
+            return replaced
         }
 
         // 2. Contained sub-range of an already-larger pending utterance without matching fingerprint.
@@ -510,7 +542,7 @@ public struct QuestionDetector: Sendable {
             segment.range.lowerBound >= existing.range.lowerBound
                 && segment.range.upperBound <= existing.range.upperBound
         }) {
-            return false
+            return nil
         }
 
         // 3. Check predecessor (last pending with lowerBound <= segment.range.lowerBound).
@@ -534,12 +566,13 @@ public struct QuestionDetector: Sendable {
                     pred.range = mergedRange
                     pred.fullFingerprint = TextFingerprint(normalizedText: mergedNorm)
                     pred.parts.append(incomingRecord)
+                    pred.members.append(sequence)
                     pred.successorLowerBound = Self.earlierBound(
                         pred.successorLowerBound,
                         earliestClosedSuccessor(after: mergedRange)
                     )
                     pendingUtterances[predIndex] = pred
-                    return true
+                    return []
                 }
                 // Close completed statements that cannot merge forward; retain unresolved ranges.
                 if Self.isCompletedStatement(pred.text) {
@@ -563,12 +596,13 @@ public struct QuestionDetector: Sendable {
                         range: mergedRange,
                         fullFingerprint: fingerprint,
                         parts: mergedParts,
+                        members: [sequence],
                         successorLowerBound: Self.earlierBound(
                             pred.successorLowerBound,
                             earliestClosedSuccessor(after: mergedRange)
                         )
                     )
-                    return true
+                    return pred.members
                 } else if !blockedByRemovedSuccessor
                     && overlap <= .milliseconds(100)
                     && combinedDuration <= configuration.maxUtteranceDuration
@@ -582,12 +616,13 @@ public struct QuestionDetector: Sendable {
                     pred.range = mergedRange
                     pred.fullFingerprint = TextFingerprint(normalizedText: mergedNorm)
                     pred.parts.append(incomingRecord)
+                    pred.members.append(sequence)
                     pred.successorLowerBound = Self.earlierBound(
                         pred.successorLowerBound,
                         earliestClosedSuccessor(after: mergedRange)
                     )
                     pendingUtterances[predIndex] = pred
-                    return true
+                    return []
                 } else {
                     // Overlap blocked by completed-statement, duration, or question boundary guard.
                     // Retain unresolved question predecessor; drop closed non-question predecessor.
@@ -619,8 +654,9 @@ public struct QuestionDetector: Sendable {
                     succ.range = mergedRange
                     succ.fullFingerprint = TextFingerprint(normalizedText: mergedNorm)
                     succ.parts.insert(incomingRecord, at: 0)
+                    succ.members.insert(sequence, at: 0)
                     pendingUtterances[succIndex] = succ
-                    return true
+                    return []
                 }
             } else if segment.range.upperBound < succ.range.upperBound {
                 let overlap = segment.range.upperBound - succ.range.lowerBound
@@ -638,8 +674,9 @@ public struct QuestionDetector: Sendable {
                     succ.range = mergedRange
                     succ.fullFingerprint = TextFingerprint(normalizedText: mergedNorm)
                     succ.parts.insert(incomingRecord, at: 0)
+                    succ.members.insert(sequence, at: 0)
                     pendingUtterances[succIndex] = succ
-                    return true
+                    return []
                 }
             }
         }
@@ -650,10 +687,11 @@ public struct QuestionDetector: Sendable {
                 range: segment.range,
                 fullFingerprint: fingerprint,
                 parts: [incomingRecord],
+                members: [sequence],
                 successorLowerBound: earliestClosedSuccessor(after: segment.range)
             )
         )
-        return true
+        return []
     }
 
     private mutating func recordActivityInterval(_ interval: ActivityInterval) {
@@ -770,7 +808,8 @@ public struct QuestionDetector: Sendable {
                 if Self.isQuestionEnding(current.text) {
                     if emitted == nil {
                         let detected = DetectedQuestion(
-                            segment: TranscriptSegment(text: current.text, range: current.range),
+                            segment: TranscriptSegment(text: current.text, range: current.range)
+                                .withQuestionMembers(current.members),
                             speechEnd: silence.speechEndInstant,
                             detectedEnd: detectedAt
                         )
@@ -824,7 +863,8 @@ public struct QuestionDetector: Sendable {
             ) {
                 if Self.isQuestionEnding(current.text) {
                     let detected = DetectedQuestion(
-                        segment: TranscriptSegment(text: current.text, range: current.range),
+                        segment: TranscriptSegment(text: current.text, range: current.range)
+                                .withQuestionMembers(current.members),
                         speechEnd: silence.speechEndInstant,
                         detectedEnd: detectedAt
                     )

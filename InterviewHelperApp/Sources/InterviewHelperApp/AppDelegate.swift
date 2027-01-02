@@ -4,10 +4,13 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let coordinator: OverlayCoordinator
     let matchCoordinator: MatchCoordinator
+    let history: InterviewHistory
+    let agyConnection = AgyConnection()
 
     weak var dashboardWindow: NSWindow?
     var openDashboardWindow: (() -> Void)?
 
+    private var retentionTask: Task<Void, Never>?
     private var isTerminating = false
     private var hasCompletedShutdown = false
 
@@ -21,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             locator = FileSystemTinyASRAssetLocator(missingReason: TinyASRModelProvisioning.unavailableMessage)
         }
         let tinyASR = TinyASRSTTProvider(assetLocator: locator)
+        let history = InterviewHistory()
+        self.history = history
         self.coordinator = overlayCoordinator
         self.matchCoordinator = MatchCoordinator(
             transport: ACPClient(),
@@ -33,13 +38,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             picker: AppImportPicker(),
             surface: overlayCoordinator,
             clock: SystemMatchClock(),
-            tinyASRModel: model
+            tinyASRModel: model,
+            history: history,
+            agyConnection: agyConnection
         )
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         matchCoordinator.launch()
+        agyConnection.check(cliPath: matchCoordinator.historyCLIPath)
+        retentionTask = Task { [history] in
+            await history.refreshRetention()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(86_400)) } catch { return }
+                await history.refreshRetention()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(refreshHistoryAfterWake),
+            name: NSWorkspace.didWakeNotification, object: nil
+        )
+    }
+
+    @objc private func refreshHistoryAfterWake(_ notification: Notification) {
+        Task { await history.refreshRetention() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -69,6 +92,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateLater
         }
         isTerminating = true
+        retentionTask?.cancel()
+        agyConnection.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
 
         Task { @MainActor [weak self] in
             guard let self else {
