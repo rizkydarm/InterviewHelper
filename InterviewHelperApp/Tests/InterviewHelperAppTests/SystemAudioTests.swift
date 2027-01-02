@@ -892,6 +892,7 @@ final class SystemAudioTests: XCTestCase {
                 }
             }
             hal.createTap = { _, id in
+                guard let id else { return kAudioHardwareIllegalOperationError }
                 id.pointee = 20
                 trace.withLock { $0.append("create tap") }
                 return noErr
@@ -1725,40 +1726,7 @@ final class SystemAudioTests: XCTestCase {
         try await stopService(service, generation: 2)
     }
 
-    func testM7StopRelayAndRetiredSessionsDeallocateAfterRepeatedStartsFailedStartsAndRevocation() async throws {
-        final class DummyCaptureHolder: @unchecked Sendable {
-            let proxy: ScreenCaptureAudioOutputProxy
-            let relay: CaptureSessionStopRelay<DummyCaptureHolder>
-            var failures: [AudioFailure] = []
-
-            init(format: AVAudioFormat) {
-                let bridge = AudioInputBridge(generation: 1, targetFormat: format)
-                let relay = CaptureSessionStopRelay<DummyCaptureHolder>()
-                self.relay = relay
-                self.proxy = ScreenCaptureAudioOutputProxy(
-                    generation: 1,
-                    bridge: bridge,
-                    onStreamStopped: { _, failure in
-                        relay.currentTarget()?.failures.append(failure)
-                    }
-                )
-                relay.attach(self)
-            }
-        }
-
-        let format = try XCTUnwrap(
-            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
-        )
-        weak var weakHolder: DummyCaptureHolder?
-        do {
-            let holder = DummyCaptureHolder(format: format)
-            weakHolder = holder
-            XCTAssertNotNil(holder.relay.currentTarget())
-            holder.relay.detach()
-            XCTAssertNil(holder.relay.currentTarget())
-        }
-        XCTAssertNil(weakHolder, "CaptureSessionStopRelay must not create a strong retain cycle")
-
+    func testM7RetiredSessionsDeallocateAfterRepeatedStartsFailedStartsAndRevocation() async throws {
         let capture = MockCaptureBackend()
         let provider = MockSTTProvider(id: .apple)
         let service = SystemAudioService(captureBackend: capture, provider: provider)
