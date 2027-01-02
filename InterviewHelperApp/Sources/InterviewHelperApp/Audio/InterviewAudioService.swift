@@ -3,6 +3,7 @@ import NoteCore
 
 enum AudioPermission: Sendable, Equatable {
     case systemAudio
+    case screenCaptureFallback
     case speech
 }
 
@@ -23,6 +24,8 @@ enum AudioStatus: Sendable, Equatable {
     case needsAssets
     case downloading(fraction: Double?)
     case listening
+    case listeningWithCoreAudio
+    case listeningWithScreenCaptureFallback
     case failed(AudioFailure)
 }
 
@@ -30,6 +33,7 @@ enum AudioEvent: Sendable, Equatable {
     case status(AudioStatus)
     case providerSelected(STTProviderID, fallbackReason: String?)
     case providerUnavailable(reason: String)
+    case playbackQuiet(Bool)
     case volatile(TranscriptSegment)
     case final(TranscriptSegment)
     case questionEnd(DetectedQuestion)
@@ -55,7 +59,9 @@ extension AudioPermission {
     var prePromptExplanation: String {
         switch self {
         case .systemAudio:
-            return "InterviewNoteHelper needs Screen & System Audio Recording access to hear system audio playback from Zoom and other apps locally. It never captures screen frames, never uses your microphone, and never saves audio."
+            return "Allow System Audio Recording to transcribe playback from Zoom and other apps on this Mac. The app never uses your microphone, reads screen frames, or saves audio. Transcription stays on this Mac."
+        case .screenCaptureFallback:
+            return "This Mac cannot start Core Audio playback capture. ScreenCaptureKit may ask for broader Screen Recording access. InterviewNoteHelper reads only playback audio, processes it locally, and saves no audio or screen frames."
         case .speech:
             return "InterviewNoteHelper needs local Speech Recognition access to transcribe Japanese interview audio on-device."
         }
@@ -65,7 +71,9 @@ extension AudioPermission {
     var settingsURL: URL? {
         switch self {
         case .systemAudio:
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            return URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AudioCapture")
+        case .screenCaptureFallback:
+            return URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture")
         case .speech:
             return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition")
         }
@@ -75,7 +83,9 @@ extension AudioPermission {
     var denialRecoveryGuidance: String {
         switch self {
         case .systemAudio:
-            return "Enable InterviewNoteHelper in System Settings > Privacy & Security > Screen & System Audio Recording, then quit and relaunch the app if macOS requests a restart. Manual search remains available."
+            return "Enable InterviewNoteHelper under System Audio Recording Only in System Settings > Privacy & Security > Screen & System Audio Recording, then quit and relaunch the app if macOS requests a restart. Manual search remains available."
+        case .screenCaptureFallback:
+            return "To use the ScreenCaptureKit fallback, allow InterviewNoteHelper under Screen & System Audio Recording in System Settings. Manual search remains available."
         case .speech:
             return "Enable InterviewNoteHelper in System Settings > Privacy & Security > Speech Recognition, then retry Interview Mode. Manual search remains available."
         }
@@ -83,6 +93,15 @@ extension AudioPermission {
 }
 
 extension AudioFailure {
+    var allowsAppleRetry: Bool {
+        switch self {
+        case .analysis, .assets, .unsupportedLocale, .denied(.speech):
+            return true
+        case .capture, .conversion, .discontinuity, .denied(.systemAudio), .denied(.screenCaptureFallback):
+            return false
+        }
+    }
+
     var recoveryGuidance: String {
         switch self {
         case .denied(let permission):
@@ -92,7 +111,7 @@ extension AudioFailure {
         case .assets:
             return "Japanese speech model download failed. Check network connectivity and retry Start Interview Mode. Manual search remains available."
         case .capture:
-            return "System audio capture stopped unexpectedly. Verify system audio playback and Screen & System Audio Recording access, then retry Start Interview Mode."
+            return "System audio capture stopped unexpectedly. Verify playback and System Audio Recording access, then retry Start Interview Mode. Relaunch if the problem persists."
         case .conversion:
             return "Captured system audio format could not be converted for local transcription. Retry Start Interview Mode."
         case .discontinuity:
@@ -112,6 +131,8 @@ extension AudioStatus {
             return "Checking audio & speech readiness…"
         case .needsPermission(.systemAudio):
             return "System audio access needed (no microphone)"
+        case .needsPermission(.screenCaptureFallback):
+            return "Starting ScreenCaptureKit fallback (Screen Recording access may be needed)"
         case .needsPermission(.speech):
             return "Local speech access needed"
         case .needsAssets:
@@ -124,6 +145,12 @@ extension AudioStatus {
             return "Downloading Japanese speech model…"
         case .listening:
             return "Listening to system audio (ja-JP)"
+        case .listeningWithCoreAudio:
+            return "Listening to system audio via Core Audio (ja-JP)"
+        case .listeningWithScreenCaptureFallback:
+            return "Listening to system audio via ScreenCaptureKit fallback (ja-JP)"
+        case .failed(.denied(.screenCaptureFallback)):
+            return "ScreenCaptureKit fallback permission denied — open System Settings"
         case .failed(.denied(.systemAudio)):
             return "System audio permission denied — open System Settings and relaunch"
         case .failed(.denied(.speech)):
@@ -151,7 +178,7 @@ extension AudioStatus {
             return "Downloading the on-device Japanese (ja-JP) speech model requires network access once; transcription runs locally afterward."
         case .failed(let failure):
             return failure.recoveryGuidance
-        case .stopped, .checking, .downloading, .listening:
+        case .stopped, .checking, .downloading, .listening, .listeningWithCoreAudio, .listeningWithScreenCaptureFallback:
             return nil
         }
     }

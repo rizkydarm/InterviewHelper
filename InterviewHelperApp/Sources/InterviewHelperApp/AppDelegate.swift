@@ -24,7 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.coordinator = overlayCoordinator
         self.matchCoordinator = MatchCoordinator(
             transport: ACPClient(),
-            audio: SystemAudioService(experimentalProvider: tinyASR),
+            audio: SystemAudioService(
+                experimentalProvider: tinyASR,
+                requestCompatibilityConsent: { await OverlayCoordinator.confirmScreenCaptureCompatibility() }
+            ),
             store: SQLiteNoteStore(),
             settings: DefaultsSettingsStore(),
             picker: AppImportPicker(),

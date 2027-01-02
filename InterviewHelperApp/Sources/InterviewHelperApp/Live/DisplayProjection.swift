@@ -101,7 +101,7 @@ enum DisplayProjection: Sendable {
         switch status {
         case .stopped:
             return nil
-        case .checking, .needsPermission, .needsAssets, .downloading, .listening, .failed:
+        case .checking, .needsPermission, .needsAssets, .downloading, .listening, .listeningWithCoreAudio, .listeningWithScreenCaptureFallback, .failed:
             return status.userFacingSummary
         }
     }

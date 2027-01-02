@@ -278,6 +278,13 @@ jobs:
           PLIST_PATH="${APP_DIR}/Contents/Info.plist"
           cp "InterviewHelperApp/Resources/Info.plist" "${PLIST_PATH}"
           plutil -lint "${PLIST_PATH}"
+          AUDIO_PURPOSE="$(/usr/libexec/PlistBuddy -c 'Print :NSAudioCaptureUsageDescription' "${PLIST_PATH}")"
+          test -n "$(printf '%s' "${AUDIO_PURPOSE}" | tr -d '[:space:]')"
+          if /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "${PLIST_PATH}" >/dev/null 2>&1; then
+            echo "::error::The app bundle must not request microphone access."
+            exit 1
+          fi
+
 
           PLIST_MINOS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${PLIST_PATH}")"
           PLIST_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${PLIST_PATH}")"

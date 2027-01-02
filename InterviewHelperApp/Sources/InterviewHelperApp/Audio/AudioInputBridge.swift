@@ -225,7 +225,7 @@ extension STTPCMChunk {
 
 // MARK: - AudioInputBridge
 
-/// Bridges ScreenCaptureKit audio callbacks on a dedicated serial queue into a bounded,
+/// Bridges system audio callbacks on a dedicated serial queue into a bounded,
 /// provider-format `AsyncStream<STTPCMChunk>` plus monotonic signal-activity events.
 ///
 /// Concurrency invariant (`@unchecked Sendable`):
@@ -236,6 +236,8 @@ extension STTPCMChunk {
 /// - `lifecycleLock` guards `isClosed` and ensures both stream continuations finish at most once.
 final class AudioInputBridge: @unchecked Sendable {
     private struct LifecycleState {
+        var failure: AudioFailure?
+        var lastInput: ContinuousClock.Instant?
         var isClosed: Bool = false
         var chunkContinuation: AsyncStream<STTPCMChunk>.Continuation?
         var eventContinuation: AsyncStream<AudioBridgeEvent>.Continuation?
@@ -277,7 +279,7 @@ final class AudioInputBridge: @unchecked Sendable {
         )
         let (eventStream, eventContinuation) = AsyncStream.makeStream(
             of: AudioBridgeEvent.self,
-            bufferingPolicy: .unbounded
+            bufferingPolicy: .bufferingNewest(configuration.maxBufferedInputs)
         )
 
         self.pcmChunks = chunkStream
@@ -374,6 +376,22 @@ final class AudioInputBridge: @unchecked Sendable {
             duration: resolvedDuration,
             observedAt: ContinuousClock().now
         )
+    }
+
+    func processTapBuffer(_ buffer: AVAudioPCMBuffer, sample: Int64, observedAt: ContinuousClock.Instant) {
+        dispatchPrecondition(condition: .onQueue(processingQueue))
+        let rate = CMTimeScale(buffer.format.sampleRate.rounded())
+        processOwnedPCMBufferOnQueue(
+            buffer,
+            presentationTime: CMTime(value: sample, timescale: rate),
+            duration: CMTime(value: Int64(buffer.frameLength), timescale: rate),
+            observedAt: observedAt
+        )
+    }
+
+    func failCaptureOnProcessingQueue(_ failure: AudioFailure) {
+        dispatchPrecondition(condition: .onQueue(processingQueue))
+        failAndClose(failure)
     }
 
     /// Testable entry point accepting an already-owned PCM buffer; dispatches synchronously
@@ -498,6 +516,7 @@ final class AudioInputBridge: @unchecked Sendable {
             outputBuffer = converted
         }
 
+        lifecycleLock.withLock { $0.lastInput = ContinuousClock.now }
         guard outputBuffer.frameLength > 0 else {
             return
         }
@@ -606,8 +625,38 @@ final class AudioInputBridge: @unchecked Sendable {
             guard !state.isClosed else { return nil }
             return state.eventContinuation
         }
-        continuation?.yield(event)
+        if let continuation, case .dropped = continuation.yield(event) {
+            failAndClose(.discontinuity)
+        }
     }
+
+    func drainProcessingQueue() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            processingQueue.async { continuation.resume() }
+        }
+    }
+
+    func waitForInput(timeout: Duration = .seconds(3)) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        repeat {
+            try Task.checkCancellation()
+            let (failure, lastInput) = lifecycleLock.withLock { ($0.failure, $0.lastInput) }
+            if let failure { throw failure }
+            if lastInput != nil { return }
+            try await Task.sleep(for: .milliseconds(10))
+        } while ContinuousClock.now < deadline
+        throw terminalFailure ?? .capture
+    }
+
+    func checkInputLiveness(since startedAt: ContinuousClock.Instant, timeout: Duration = .seconds(3)) {
+        dispatchPrecondition(condition: .onQueue(processingQueue))
+        let lastInput = lifecycleLock.withLock { $0.lastInput ?? startedAt }
+        if lastInput.duration(to: .now) >= timeout {
+            failAndClose(.capture)
+        }
+    }
+
+    var terminalFailure: AudioFailure? { lifecycleLock.withLock { $0.failure } }
 
     private func failAndClose(_ failure: AudioFailure) {
         let continuations: (
@@ -618,6 +667,7 @@ final class AudioInputBridge: @unchecked Sendable {
                 return (nil, nil)
             }
             state.isClosed = true
+            state.failure = failure
             let chunks = state.chunkContinuation
             let events = state.eventContinuation
             state.chunkContinuation = nil
@@ -625,8 +675,8 @@ final class AudioInputBridge: @unchecked Sendable {
             return (chunks, events)
         }
 
-        continuations.0?.finish()
         continuations.1?.yield(.failure(failure))
+        continuations.0?.finish()
         continuations.1?.finish()
         releaseQueueConfinedState()
     }
@@ -758,13 +808,13 @@ final class ScreenCaptureAudioOutputProxy: NSObject, SCStreamOutput, SCStreamDel
 
     static func classifyStreamError(_ error: any Error) -> AudioFailure {
         if let scError = error as? SCStreamError, scError.code == .userDeclined {
-            return .denied(.systemAudio)
+            return .denied(.screenCaptureFallback)
         }
         let nsError = error as NSError
         if nsError.domain == SCStreamErrorDomain,
            nsError.code == SCStreamError.Code.userDeclined.rawValue
         {
-            return .denied(.systemAudio)
+            return .denied(.screenCaptureFallback)
         }
         return .capture
     }

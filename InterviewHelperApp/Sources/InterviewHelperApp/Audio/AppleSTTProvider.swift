@@ -32,6 +32,12 @@ final class AnalyzerTeardownOwner: @unchecked Sendable {
 /// Apple SpeechAnalyzer + SpeechTranscriber implementation of `STTProvider`.
 /// Owns Apple-specific permission, `AssetInventory`, analyzer format negotiation, and result streaming.
 struct AppleSTTProvider: STTProvider {
+    private enum SpeechPermissionCheckResult {
+        case granted
+        case needsPrompt
+        case denied
+    }
+
     private static let speechUsageDescriptionKey = "NSSpeechRecognitionUsageDescription"
 
     let id: STTProviderID = .apple
@@ -256,7 +262,7 @@ struct AppleSTTProvider: STTProvider {
 
     // MARK: - Private Helpers
 
-    private func checkSpeechPermission() -> AudioPermissionCheckResult {
+    private func checkSpeechPermission() -> SpeechPermissionCheckResult {
         // On macOS 26, SpeechAnalyzer / SpeechTranscriber runs on-device without requiring
         // legacy SFSpeechRecognizer TCC authorization unless Info.plist declares speech usage.
         guard Bundle.main.object(forInfoDictionaryKey: Self.speechUsageDescriptionKey) != nil else {
