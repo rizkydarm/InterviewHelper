@@ -12,6 +12,12 @@ final class MatchCoordinator {
     private let clock: any MatchClock
     private let workExecutor: any LiveMatchWorkExecutor
     private let tinyASRModel: TinyASRModelProvisioning?
+    private let history: InterviewHistory?
+    private let agyConnection: AgyConnection?
+    private var historyQuestion: UInt64?
+    private var historyQuestionCount: UInt64 = 0
+    var historyCLIPath: String? { currentSettings.cliPath }
+
     private let latestSearchVersion = LatestVersionTracker()
 
     private(set) var phase: MatchPhase = .idle
@@ -83,7 +89,9 @@ final class MatchCoordinator {
         surface: any OverlaySurface,
         clock: any MatchClock = SystemMatchClock(),
         workExecutor: any LiveMatchWorkExecutor = ConcurrentLiveMatchWorker(),
-        tinyASRModel: TinyASRModelProvisioning? = nil
+        tinyASRModel: TinyASRModelProvisioning? = nil,
+        history: InterviewHistory? = nil,
+        agyConnection: AgyConnection? = nil
     ) {
         self.transport = transport
         self.audio = audio
@@ -94,6 +102,8 @@ final class MatchCoordinator {
         self.clock = clock
         self.workExecutor = workExecutor
         self.tinyASRModel = tinyASRModel
+        self.history = history
+        self.agyConnection = agyConnection
     }
 
     func launch() {
@@ -167,6 +177,8 @@ final class MatchCoordinator {
             return
         }
         isShuttingDown = true
+        history?.end()
+        history?.cancelCleanup()
 
         let pendingModelOperation = modelTask
         pendingModelOperation?.cancel()
@@ -215,7 +227,9 @@ final class MatchCoordinator {
             await pendingModelOperation?.value
         }
         teardownTask = task
+        async let drain: Void? = history?.waitForDrain()
         await task.value
+        _ = await drain
     }
 
     // MARK: - Initial Store Load
@@ -274,6 +288,9 @@ final class MatchCoordinator {
         }
 
         let provider = providerOverride ?? currentSettings.transcriptionProvider
+        historyQuestion = nil
+        historyQuestionCount = 0
+        history?.beginInterview()
         requestedProvider = provider
         activeProvider = nil
         transcriptionReason = nil
@@ -322,6 +339,8 @@ final class MatchCoordinator {
 
     private func stopInterview(retainingAudioFailure failure: AudioFailure?) {
         let wasRunning = isRunning
+        history?.end(interrupted: failure != nil)
+        historyQuestion = nil
         invalidateActiveQuestion()
 
         let stopInterviewGen = nextInterviewGeneration()
@@ -429,6 +448,7 @@ final class MatchCoordinator {
             return
         }
         latestACPStatus = status
+        agyConnection?.observeLiveStatus(status)
         renderCurrentState()
     }
 
@@ -452,14 +472,23 @@ final class MatchCoordinator {
                 stopInterview(retainingAudioFailure: failure)
                 return
             }
-            if status == .checking { playbackQuiet = false }
+            switch status {
+            case .listening, .listeningWithCoreAudio, .listeningWithScreenCaptureFallback:
+                history?.start(provider: requestedProvider, selected: activeProvider)
+            case .checking:
+                playbackQuiet = false
+            default:
+                break
+            }
             latestAudioStatus = status
             renderCurrentState()
         case .playbackQuiet(let quiet):
             playbackQuiet = quiet
             renderCurrentState()
         case .providerSelected(let provider, let reason):
-            activeProvider = provider == .apple ? .apple : .tinyASR
+            let selected: TranscriptionProviderKind = provider == .apple ? .apple : .tinyASR
+            activeProvider = selected
+            history?.selectProvider(selected)
             transcriptionReason = reason
             renderCurrentState()
         case .providerUnavailable(let reason):
@@ -469,6 +498,7 @@ final class MatchCoordinator {
             latestTranscript = segment.text
             renderCurrentState()
         case .final(let segment):
+            history?.append(.segment(HistorySegment(segment)))
             latestTranscript = segment.text
             renderCurrentState()
         case .questionEnd(let detected):
@@ -495,6 +525,13 @@ final class MatchCoordinator {
         invalidateActiveQuestion()
 
         questionCounter &+= 1
+        historyQuestion = nil
+        if let history, history.activeID != nil,
+           let question = HistoryQuestion(number: historyQuestionCount + 1, segment: HistorySegment(detected.segment)) {
+            historyQuestionCount = question.number
+            historyQuestion = question.number
+            history.append(.question(question))
+        }
         let capturedRevision = snapshot.revision
         let capturedNotes = snapshot.notes
         let token = MatchToken(
@@ -733,6 +770,7 @@ final class MatchCoordinator {
             return
         }
 
+        recordHistoryMatch(.agy, noteID: selection.matchedID)
         let orderedIDs = [selection.matchedID] + selection.alternatives
         selectionState = LiveSelectionState(
             revision: snapshot.revision,
@@ -770,6 +808,7 @@ final class MatchCoordinator {
         let validIDs = Set(snapshot.notes.map(\.id))
         let topIDs = Array(rankedIDs.filter { validIDs.contains($0) }.prefix(3))
 
+        recordHistoryMatch(.local, noteID: topIDs.first)
         if let primaryID = topIDs.first {
             selectionState = LiveSelectionState(
                 revision: snapshot.revision,
@@ -814,6 +853,18 @@ final class MatchCoordinator {
         }
         activeQuestion = nil
         current.cancelTasks(includeLocalRank: true)
+    }
+
+    private func recordHistoryMatch(_ method: HistoryMatchMethod, noteID: NoteID?) {
+        guard let history, history.activeID != nil else { return }
+        history.append(.match(HistoryMatch(
+            questionNumber: historyQuestion,
+            question: nil,
+            method: noteID == nil ? .noHit : method,
+            noteID: noteID,
+            noteRevision: snapshot.revision,
+            elapsedMicros: history.elapsedMicros
+        )))
     }
 
     // MARK: - Shortcuts & Manual Search
@@ -876,6 +927,7 @@ final class MatchCoordinator {
         automaticPhase = isRunning ? .listening : .idle
         isNoHit = false
 
+        recordHistoryMatch(.manual, noteID: chosenID)
         let didChangeSelection = chosenID != current.selectedID
         selectionState = LiveSelectionState(
             revision: snapshot.revision,
@@ -955,10 +1007,12 @@ final class MatchCoordinator {
         searchState = nil
 
         // Invalidate pending automatic work BEFORE publishing manual selection.
+        if activeQuestion == nil && selectionState == nil { historyQuestion = nil }
         invalidateActiveQuestion()
         questionBarrier = clock.now
         automaticPhase = isRunning ? .listening : .idle
         isNoHit = false
+        recordHistoryMatch(.manual, noteID: id)
         selectionState = LiveSelectionState(
             revision: snapshot.revision,
             selectedID: id,
@@ -1049,6 +1103,7 @@ final class MatchCoordinator {
     private func applyCommittedImport(_ committed: NoteSnapshot) {
         // In one main-actor turn: retire active token, install snapshot, clear transient state.
         invalidateActiveQuestion()
+        historyQuestion = nil
         questionBarrier = clock.now
 
         snapshot = committed
@@ -1116,6 +1171,7 @@ final class MatchCoordinator {
             transcriptionProvider: currentSettings.transcriptionProvider
         )
         settings.save(currentSettings)
+        agyConnection?.check(cliPath: newPath)
 
         if isRunning {
             // Retire pending ACP attempt by committing local fallback, then restart ACP.

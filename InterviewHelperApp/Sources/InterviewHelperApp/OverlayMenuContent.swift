@@ -4,6 +4,8 @@ import SwiftUI
 
 struct OverlayMenuContent: View {
     let coordinator: OverlayCoordinator
+    var agyConnection: AgyConnection? = nil
+    var recheckAgy: () -> Void = {}
     let showDashboard: (OpenWindowAction) -> Void
     @Environment(\.openWindow) private var openWindow
 
@@ -138,6 +140,11 @@ struct OverlayMenuContent: View {
 
         Button("Import Notes…") {
             coordinator.send(.importNotes)
+        }
+
+        if let agyConnection {
+            AgyConnectionLabel(state: agyConnection.state)
+            Button("Recheck agy Connection", action: recheckAgy)
         }
 
         Button("Choose agy CLI…") {

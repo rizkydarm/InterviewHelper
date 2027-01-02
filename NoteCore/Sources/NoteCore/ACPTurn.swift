@@ -64,6 +64,7 @@ public enum ACPTurnOutcome: Sendable, Equatable {
     case ignored
     case appendedText(String)
     case completed(MatchSelection)
+    case completedTranscript(String)
     case failed(ACPTurnFailure)
     case cancelled
 }
@@ -82,6 +83,7 @@ public enum ACPTurnState: Sendable, Equatable {
     case running
     case cancelling
     case completed(MatchSelection)
+    case completedTranscript(String)
     case failed(ACPTurnFailure)
     case cancelled
 
@@ -89,7 +91,7 @@ public enum ACPTurnState: Sendable, Equatable {
         switch self {
         case .running, .cancelling:
             return false
-        case .completed, .failed, .cancelled:
+        case .completed, .completedTranscript, .failed, .cancelled:
             return true
         }
     }
@@ -101,6 +103,7 @@ public struct ACPTurnReducer: Sendable, Equatable {
     public let rpcID: ACPRPCID
     public let allowedIDs: Set<NoteID>
     public let maxResponseBytes: Int
+    private let acceptsTranscript: Bool
 
     public private(set) var state: ACPTurnState = .running
     public private(set) var assembledText: String = ""
@@ -111,13 +114,15 @@ public struct ACPTurnReducer: Sendable, Equatable {
         sessionID: String,
         rpcID: ACPRPCID,
         allowedIDs: Set<NoteID>,
-        maxResponseBytes: Int = ACPProtocolConstants.defaultMaxResponseBytes
+        maxResponseBytes: Int = ACPProtocolConstants.defaultMaxResponseBytes,
+        acceptsTranscript: Bool = false
     ) {
         self.generation = generation
         self.sessionID = sessionID
         self.rpcID = rpcID
         self.allowedIDs = allowedIDs
         self.maxResponseBytes = max(1, maxResponseBytes)
+        self.acceptsTranscript = acceptsTranscript
     }
 
     public mutating func beginCancellation() {
@@ -301,6 +306,16 @@ public struct ACPTurnReducer: Sendable, Equatable {
             assembledText.removeAll(keepingCapacity: false)
             assembledByteCount = 0
             return ACPTurnStep(outcome: .failed(failure))
+        }
+
+        if acceptsTranscript {
+            let transcript = assembledText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !transcript.isEmpty else {
+                state = .failed(.invalidTerminalResult)
+                return ACPTurnStep(outcome: .failed(.invalidTerminalResult))
+            }
+            state = .completedTranscript(transcript)
+            return ACPTurnStep(outcome: .completedTranscript(transcript))
         }
 
         do {

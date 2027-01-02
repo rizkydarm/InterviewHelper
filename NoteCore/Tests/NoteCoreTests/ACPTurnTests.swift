@@ -63,6 +63,27 @@ final class ACPTurnTests: XCTestCase {
         return .notification(method: "session/update", params: .object(params))
     }
 
+    func testCleanupReturnsPlainTextAndRejectsToolRequests() {
+        let token = ACPGenerationToken(command: 1, incarnation: 1, turn: 1)
+        let rpcID = ACPRPCID.int(1)
+        var cleanup = ACPTurnReducer(
+            generation: token, sessionID: "cleanup", rpcID: rpcID,
+            allowedIDs: [], acceptsTranscript: true
+        )
+        _ = cleanup.receive(makeChunkFrame(sessionID: "other", text: "Ignored"), generation: token)
+        _ = cleanup.receive(makeChunkFrame(sessionID: "cleanup", text: "Edited transcript."), generation: token)
+        var toolTurn = cleanup
+        let tool = toolTurn.receive(
+            makeChunkFrame(sessionID: "cleanup", updateType: "tool_call"), generation: token
+        )
+        XCTAssertEqual(tool.outcome, .failed(.toolOrPermissionRejected(method: "tool_call")))
+        let final = cleanup.receive(
+            .response(id: rpcID, result: .object(["stopReason": .string("end_turn")])),
+            generation: token
+        )
+        XCTAssertEqual(final.outcome, .completedTranscript("Edited transcript."))
+    }
+
     func testPublicTypesConformToSendableAndEquatable() {
         assertSendableAndEquatable(ACPRequestValidationError.self)
         assertSendableAndEquatable(ACPValidatedMatchRequest.self)

@@ -158,12 +158,17 @@ actor ACPClient: ACPTransport {
         var watchdogTask: Task<Void, Never>?
     }
 
+    private enum TurnResult: Sendable {
+        case match(MatchSelection)
+        case transcript(String)
+    }
+
     private struct ActiveTurn {
         let token: ACPGenerationToken
         let rpcID: ACPRPCID
         var reducer: ACPTurnReducer
         let writeGate: WriteGate
-        var continuation: CheckedContinuation<MatchSelection, Error>?
+        var continuation: CheckedContinuation<TurnResult, Error>?
     }
 
     private struct DrainingTurn {
@@ -219,7 +224,7 @@ actor ACPClient: ACPTransport {
     private var recoveryTask: Task<Void, Never>? = nil
     private var retiringChildTasks: [UInt64: Task<Void, Never>] = [:]
 
-    private var finishedTurnResults: [ACPGenerationToken: Result<MatchSelection, Error>] = [:]
+    private var finishedTurnResults: [ACPGenerationToken: Result<TurnResult, Error>] = [:]
     private var finishedHandshakeResults: [HandshakeResultKey: Result<ACPJSONValue, Error>] = [:]
 
     var finishedTurnResultCount: Int {
@@ -234,7 +239,8 @@ actor ACPClient: ACPTransport {
         incarnation?.decoder.bufferedByteCount ?? 0
     }
 
-    init() {
+    init(modelID: String? = nil) {
+        self.modelID = modelID
         self.childFactory = LiveACPChildFactory()
         self.configuration = .default
         self.sleep = { nanoseconds in
@@ -246,9 +252,12 @@ actor ACPClient: ACPTransport {
         self.beforeHandleChildEvent = nil
     }
 
+    private let modelID: String?
+
     init(
         childFactory: any ACPChildFactory,
         configuration: ACPClientConfiguration = .default,
+        modelID: String? = ACPProtocolConstants.requiredModelID,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
         },
@@ -257,6 +266,7 @@ actor ACPClient: ACPTransport {
         },
         beforeHandleChildEvent: (@Sendable (ACPChildEvent) async -> Void)? = nil
     ) {
+        self.modelID = modelID
         self.childFactory = childFactory
         self.configuration = configuration
         self.sleep = sleep
@@ -359,9 +369,7 @@ actor ACPClient: ACPTransport {
         canDispatch: @escaping @Sendable () -> Bool
     ) async throws -> MatchSelection {
         try Task.checkCancellation()
-        guard canDispatch() else {
-            throw MatchTransportError.timeout
-        }
+        guard canDispatch() else { throw MatchTransportError.timeout }
 
         let validated: ACPValidatedMatchRequest
         do {
@@ -370,10 +378,28 @@ actor ACPClient: ACPTransport {
             throw MatchTransportError.protocolFailure
         }
 
+        let result = try await runTurn(
+            promptText: validated.promptText,
+            allowedIDs: validated.allowedIDs,
+            canDispatch: canDispatch
+        )
+        guard case .match(let selection) = result else { throw MatchTransportError.protocolFailure }
+        return selection
+    }
+
+    func cleanTranscript(prompt: String) async throws -> String {
+        let result = try await runTurn(promptText: prompt, allowedIDs: nil, canDispatch: { true })
+        guard case .transcript(let cleaned) = result else { throw MatchTransportError.protocolFailure }
+        return cleaned
+    }
+
+    private func runTurn(
+        promptText: String,
+        allowedIDs: Set<NoteID>?,
+        canDispatch: @escaping @Sendable () -> Bool
+    ) async throws -> TurnResult {
         try Task.checkCancellation()
-        guard canDispatch() else {
-            throw MatchTransportError.timeout
-        }
+        guard canDispatch() else { throw MatchTransportError.timeout }
 
         guard var current = incarnation else {
             throw transportErrorForUnavailableState()
@@ -396,8 +422,9 @@ actor ACPClient: ACPTransport {
             generation: token,
             sessionID: sessionID,
             rpcID: rpcID,
-            allowedIDs: validated.allowedIDs,
-            maxResponseBytes: configuration.maxResponseBytes
+            allowedIDs: allowedIDs ?? [],
+            maxResponseBytes: allowedIDs == nil ? 64 * 1024 : configuration.maxResponseBytes,
+            acceptsTranscript: allowedIDs == nil
         )
 
         current.phase = .busy(
@@ -418,7 +445,7 @@ actor ACPClient: ACPTransport {
                 token: token,
                 rpcID: rpcID,
                 sessionID: sessionID,
-                promptText: validated.promptText,
+                promptText: promptText,
                 child: child,
                 writeGate: writeGate,
                 canDispatch: canDispatch
@@ -439,7 +466,7 @@ actor ACPClient: ACPTransport {
         child: any ACPChildProcess,
         writeGate: WriteGate,
         canDispatch: @escaping @Sendable () -> Bool
-    ) async throws -> MatchSelection {
+    ) async throws -> TurnResult {
         if Task.isCancelled {
             _ = writeGate.invalidateIfUnsent()
             cancelTurn(token: token, waiterAlreadyCancelled: true)
@@ -456,6 +483,9 @@ actor ACPClient: ACPTransport {
         let payload: Data
         do {
             payload = try await encodePrompt(rpcID, sessionID, promptText)
+            guard payload.count <= configuration.maxFrameBytes else {
+                throw MatchTransportError.protocolFailure
+            }
         } catch is CancellationError {
             _ = writeGate.invalidateIfUnsent()
             cancelTurn(token: token, waiterAlreadyCancelled: true)
@@ -606,11 +636,12 @@ actor ACPClient: ACPTransport {
                 return
             }
 
+            let selectedModelID = modelID ?? AgyEffort.saved.modelID
             let setModelID = ACPRPCID.int(nextRPCID())
             let setModelPayload = try ACPFrameEncoder.encodeSessionSetModel(
                 id: setModelID,
                 sessionID: sessionID,
-                modelID: ACPProtocolConstants.requiredModelID
+                modelID: selectedModelID
             )
             let setModelResult = try await performHandshakeRPC(
                 incarnationID: incarnationID,
@@ -620,7 +651,7 @@ actor ACPClient: ACPTransport {
             )
             try ACPHandshakeParser.validateSetModelResult(
                 setModelResult,
-                expectedModelID: ACPProtocolConstants.requiredModelID
+                expectedModelID: selectedModelID
             )
 
             guard var active = incarnation,
@@ -810,7 +841,7 @@ actor ACPClient: ACPTransport {
         incarnation = current
     }
 
-    private func awaitTurnResult(token: ACPGenerationToken) async throws -> MatchSelection {
+    private func awaitTurnResult(token: ACPGenerationToken) async throws -> TurnResult {
         if Task.isCancelled {
             cancelTurn(token: token, waiterAlreadyCancelled: true)
             finishedTurnResults.removeValue(forKey: token)
@@ -825,7 +856,7 @@ actor ACPClient: ACPTransport {
     }
 
     private func attachTurnWaiter(
-        _ continuation: CheckedContinuation<MatchSelection, Error>,
+        _ continuation: CheckedContinuation<TurnResult, Error>,
         for token: ACPGenerationToken
     ) {
         if let finished = finishedTurnResults.removeValue(forKey: token) {
@@ -998,7 +1029,7 @@ actor ACPClient: ACPTransport {
 
     private func resolveActiveTurn(
         _ turn: inout ActiveTurn,
-        with result: Result<MatchSelection, Error>
+        with result: Result<TurnResult, Error>
     ) {
         if let continuation = turn.continuation {
             turn.continuation = nil
@@ -1185,7 +1216,12 @@ actor ACPClient: ACPTransport {
             case .completed(let selection):
                 current.phase = .ready(sessionID: sessionID)
                 incarnation = current
-                resolveActiveTurn(&turn, with: .success(selection))
+                resolveActiveTurn(&turn, with: .success(.match(selection)))
+
+            case .completedTranscript(let transcript):
+                current.phase = .ready(sessionID: sessionID)
+                incarnation = current
+                resolveActiveTurn(&turn, with: .success(.transcript(transcript)))
 
             case .cancelled:
                 // Unexpected server-side cancellation while turn was not locally cancelled.
